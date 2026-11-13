@@ -1,0 +1,836 @@
+"""
+SkillCorner Analytics Cup 2 — Hierarchical Bayesian Fatigue Model (PyMC)
+========================================================================
+
+Phase 2 of the fatigue-prediction pipeline: hierarchical Bayesian model
+with partial pooling event → player → match and a latent per-player
+fatigue trajectory.
+
+Feature engineering (Phase 1) lives in ``feature_eng.py``; this module
+consumes the Parquet feature tables it produces.
+
+Outputs are written to ``models/`` as NetCDF (ArviZ InferenceData).
+"""
+
+from __future__ import annotations
+
+import os
+import platform
+import sys
+from typing import Any, Dict, Final, List, Optional, Tuple
+
+import numpy as np
+import polars as pl
+
+# Force PyTensor to use macOS's native Apple Clang C++ compiler instead of Conda's
+# bundled compiler toolchain. On Intel Macs with newer macOS versions, Conda's
+# clang/linker flags often conflict with Apple's system linker (causing garbled
+# linker errors like "library imit=] is not found" during lazylinker compilation).
+# Note: This must be set BEFORE importing pymc or pytensor so PyTensor reads the
+# configuration during initialization.
+if sys.platform == "darwin" and platform.machine() == "x86_64":
+    os.environ.setdefault("PYTENSOR_FLAGS", "cxx=/usr/bin/clang++")
+
+from feature_eng import FEATURES_CACHE, MATCH_IDS  # noqa: E402
+
+_ROOT = os.path.dirname(os.path.abspath(__file__))
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def pd_factorize(s: pl.Series | np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Tiny factorize helper (keeps this module free of a hard pandas dep)."""
+    import pandas as pd  # local import
+
+    codes, uniques = pd.factorize(pd.Series(s))
+    return codes.astype(np.int64), np.asarray(uniques)
+
+
+# ---------------------------------------------------------------------------
+# Model inputs
+# ---------------------------------------------------------------------------
+
+def _to_model_inputs(
+    df: pl.DataFrame,
+    feature_cols: List[str],
+) -> Dict[str, Any]:
+    """Convert a Polars feature frame into arrays for the PyMC model."""
+    pdf = df.to_pandas()
+    # Drop rows with any missing values (Polars drop_nulls does not catch NaN floats;
+    # PyMC cannot model NaN observations cleanly under partial pooling).
+    keep_cols = feature_cols + ["event_subtype", "match_id", "player_id", "duration_s"]
+    has_minute = "minute_start" in pdf.columns
+    if has_minute:
+        keep_cols.append("minute_start")
+    pdf = pdf.dropna(subset=keep_cols).reset_index(drop=True)
+
+    # Encode categorical covariates.
+    subtype_codes, subtype_uniques = pd_factorize(pdf["event_subtype"].astype(str))
+
+    # Map match_id & player_id to integer indices for partial pooling.
+    # match_idx / player_idx are PER-EVENT (one code per event row).
+    match_codes, match_uniques = pd_factorize(pdf["match_id"].astype(str))
+    player_codes, player_uniques = pd_factorize(pdf["player_id"].astype(str))
+
+    # Per-player match assignment (aligned to player_uniques order), used as the
+    # match-level prior mean for the player-level intercept/slope.
+    pdf_s = pdf.copy()
+    pdf_s["player_id"] = pdf_s["player_id"].astype(str)
+    pdf_s["match_id"] = pdf_s["match_id"].astype(str)
+    player_to_match = pdf_s.drop_duplicates("player_id").set_index("player_id")["match_id"]
+    match_code_of = {m: i for i, m in enumerate(match_uniques)}
+    player_match_idx = np.array(
+        [match_code_of[player_to_match[p]] for p in player_uniques], dtype=np.int64
+    )
+
+    # Standardize features (z-score) so all metrics have mean 0, variance 1.
+    # This aligns feature scales with standard Normal(0, 1) and HalfNormal(1) priors
+    # and prevents numerical overflow in HMC gradients.
+    y_raw = pdf[feature_cols].to_numpy(dtype=np.float64)
+    y_mean = np.nanmean(y_raw, axis=0)
+    y_std = np.nanstd(y_raw, axis=0)
+    y_std[y_std == 0] = 1.0
+    y = (y_raw - y_mean) / y_std
+
+    # Match progress normalized to [0, 1] (0 = kickoff, 1 = 90th min)
+    if has_minute:
+        progress = pdf["minute_start"].to_numpy(dtype=np.float64) / 90.0
+    else:
+        progress = np.arange(len(pdf), dtype=np.float64) / max(len(pdf), 1)
+
+    # Standardize duration
+    dur_raw = pdf["duration_s"].to_numpy(dtype=np.float64)
+    dur_std = float(np.std(dur_raw)) if float(np.std(dur_raw)) > 0 else 1.0
+    duration = (dur_raw - float(np.mean(dur_raw))) / dur_std
+
+    return {
+        "y": y,
+        "y_mean": y_mean,
+        "y_std": y_std,
+        "match_progress": progress,
+        "n_events": int(len(pdf)),
+        "n_features": int(len(feature_cols)),
+        "n_matches": int(len(match_uniques)),
+        "n_players": int(len(player_uniques)),
+        "match_idx": match_codes,
+        "player_idx": player_codes,
+        "player_match_idx": player_match_idx,
+        "subtype_idx": subtype_codes,
+        "n_subtypes": int(len(subtype_uniques)),
+        "duration": duration,
+        "feature_cols": feature_cols,
+        "match_uniques": list(match_uniques),
+        "player_uniques": list(player_uniques),
+        "subtype_uniques": list(subtype_uniques),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 — Hierarchical Bayesian model (PyMC)
+# ---------------------------------------------------------------------------
+
+def build_fatigue_model(
+    model_inputs: Dict[str, Any],
+    joint: bool = False,
+    anchor_feature: Optional[str] = "midhip_speed_mean",
+):
+    """Build the hierarchical Bayesian fatigue model.
+
+    Latent fatigue state per player in match at normalized match progress t in [0, 1]::
+
+        f[m, p, t] = alpha_p + beta_p * t + eps
+
+    with player-level partial pooling to match-level hyperpriors, and a
+    per-feature likelihood::
+
+        y[k] ~ Normal(lambda_k + phi_k * f + gamma_k * covariates, sigma_k)
+
+    The factor loading phi for `anchor_feature` (default: midhip_speed_mean) is
+    anchored to -1.0. Because physical fatigue reduces running speed, this fixes
+    both sign reflection across MCMC chains and factor scale indeterminacy,
+    ensuring that a positive beta_p unambiguously represents accumulated fatigue.
+
+    Returns the PyMC model (requires ``pymc`` to be installed).
+    """
+    try:
+        import pymc as pm
+        import pytensor.tensor as pt
+    except ImportError as exc:  # pragma: no cover - guarded optional dep
+        raise ImportError(
+            "pymc is required to build/fit the Bayesian fatigue model. "
+            "Install it with `uv add pymc`."
+        ) from exc
+
+    y = model_inputs["y"]
+    n_events = model_inputs["n_events"]
+    n_features = model_inputs["n_features"]
+    n_matches = model_inputs["n_matches"]
+    n_players = model_inputs["n_players"]
+    match_idx = model_inputs["match_idx"]
+    player_idx = model_inputs["player_idx"]
+    subtype_idx = model_inputs["subtype_idx"]
+    n_subtypes = model_inputs["n_subtypes"]
+    duration = model_inputs["duration"]
+    player_match_idx = model_inputs["player_match_idx"]
+    feature_cols = model_inputs["feature_cols"]
+
+    coords = {
+        "event": np.arange(n_events),
+        "feature": np.arange(n_features),
+        "match": np.arange(n_matches),
+        "player": np.arange(n_players),
+        "subtype": np.arange(n_subtypes),
+    }
+
+    with pm.Model(coords=coords) as model:
+        # ------- Match-level hyperpriors -------
+        mu_match = pm.Normal("mu_match", mu=0.0, sigma=1.0, dims="match")
+        sigma_match = pm.HalfNormal("sigma_match", sigma=1.0, dims="match")
+        nu_match = pm.Normal("nu_match", mu=0.0, sigma=0.5, dims="match")
+        tau_match = pm.HalfNormal("tau_match", sigma=0.5, dims="match")
+
+        # ------- Player-level fatigue intercept & slope (partial pooling) -------
+        # match_idx is per-event; player_match_idx is per-player (size n_players),
+        # so the player-level priors are keyed by the player's own match.
+        alpha_p = pm.Normal(
+            "alpha_p", mu=mu_match[player_match_idx], sigma=sigma_match[player_match_idx], dims="player"
+        )
+        beta_p = pm.Normal(
+            "beta_p", mu=nu_match[player_match_idx], sigma=tau_match[player_match_idx], dims="player"
+        )
+
+        # Match progress (normalized: minute / 90.0) as the time covariate.
+        match_progress = model_inputs["match_progress"]
+        progress = pm.Data("match_progress", match_progress, dims="event")
+        f_latent = alpha_p[player_idx] + beta_p[player_idx] * progress
+        f_latent = pm.Deterministic("f_latent", f_latent, dims="event")
+
+        # ------- Covariates: event duration + subtype -------
+        gamma_dur = pm.Normal("gamma_dur", mu=0.0, sigma=1.0, dims="feature")
+        gamma_subtype = pm.Normal(
+            "gamma_subtype", mu=0.0, sigma=1.0, dims=("feature", "subtype")
+        )
+        covariate_effect = (
+            gamma_dur[:, None] * duration[None, :]
+            + gamma_subtype[:, subtype_idx]
+        )  # (feature, event)
+
+        # ------- Per-feature likelihood & factor loadings -------
+        lam = pm.Normal("lam", mu=0.0, sigma=1.0, dims="feature")
+        sigma = pm.HalfNormal("sigma", sigma=1.0, dims="feature")
+
+        if anchor_feature and anchor_feature in feature_cols:
+            anchor_idx = feature_cols.index(anchor_feature)
+            # Anchor loading to -1.0: fixes sign reflection across chains and identifies scale.
+            # Fatigue reduces running speed, so -1.0 guarantees that positive beta_p unambiguously
+            # represents accumulated fatigue (measured in standard deviations of speed reduction).
+            phi_anchor = pt.as_tensor_variable(np.array([-1.0]))
+            phi_free = pm.Normal("phi_free", mu=0.0, sigma=1.0, shape=n_features - 1)
+            if anchor_idx == 0:
+                phi_tensor = pt.concatenate([phi_anchor, phi_free])
+            elif anchor_idx == n_features - 1:
+                phi_tensor = pt.concatenate([phi_free, phi_anchor])
+            else:
+                phi_tensor = pt.concatenate([phi_free[:anchor_idx], phi_anchor, phi_free[anchor_idx:]])
+            phi = pm.Deterministic("phi", phi_tensor, dims="feature")
+        else:
+            phi = pm.Normal("phi", mu=0.0, sigma=1.0, dims="feature")
+
+        mu = lam[:, None] + phi[:, None] * f_latent[None, :] + covariate_effect
+
+        if joint:
+            # Optional multivariate likelihood with LKJ correlation prior.
+            chol_corr = pm.LKJCholeskyCov(
+                "chol_corr", n=n_features, eta=2.0, sd_dist=pm.HalfNormal.dist(1.0)
+            )
+            pm.MvNormal(
+                "y_obs",
+                mu=mu.T,
+                chol=chol_corr,
+                observed=y,
+                dims=("event", "feature"),
+            )
+        else:
+            pm.Normal("y_obs", mu=mu.T, sigma=sigma, observed=y, dims=("event", "feature"))
+
+    return model
+
+
+def run_inference(
+    model_inputs: Dict[str, Any],
+    draws: int = 500,
+    tune: int = 500,
+    chains: int = 4,
+    target_accept: float = 0.9,
+    joint: bool = False,
+    anchor_feature: Optional[str] = "midhip_speed_mean",
+):
+    """Sample the fatigue model with NUTS and return the model + an InferenceData.
+
+    Uses PyMC's default ``nutpie`` sampler when the C toolchain can compile it;
+    otherwise falls back to a pure-Python PyTensor linker + PyMC legacy NUTS
+    (needed on macOS toolchains that can't compile pytensor's C extension).
+    The InferenceData is rebuilt with explicit dims from
+    ``model.named_vars_to_dims`` (PyMC's auto-ArviZ conversion mis-infers dims
+    for the per-event latent variable).
+    """
+    import shutil
+    import sys
+
+    import arviz as az
+    import pytensor
+    import xarray as xr
+    from pymc.backends.arviz import coords_and_dims_for_inferencedata
+
+    def _c_linker_usable() -> bool:
+        """Return True if pytensor can compile its C extension (needed by nutpie)."""
+        cache_dir = os.path.expanduser(
+            "~/.pytensor/compiledir_macOS-26.6.2-x86_64-i386-64bit-i386-3.12.16-64"
+        )
+        if os.path.exists(cache_dir):
+            shutil.rmtree(cache_dir, ignore_errors=True)
+        saved_linker = pytensor.config.linker
+        pytensor.config.linker = "cvm"
+        pytensor.config.cxx = ""
+        try:
+            import pytensor.tensor as pt
+
+            f = pytensor.function([], pt.constant(1.0))
+            f()
+            return True
+        except Exception:
+            return False
+        finally:
+            pytensor.config.linker = saved_linker
+
+    # Check both that the C toolchain compiles AND that nutpie is importable.
+    try:
+        import nutpie  # noqa: F401
+
+        nutpie_available = True
+    except Exception:
+        nutpie_available = False
+
+    use_nutpie = _c_linker_usable() and nutpie_available
+    print(f"~~~~~~~~~~Using nutpie: {use_nutpie}")
+    if not use_nutpie:
+        # nutpie requires C compilation; hide it so PyMC uses its legacy NUTS sampler.
+        sys.modules["nutpie"] = None
+        pytensor.config.linker = "py"
+        pytensor.config.cxx = ""
+
+    import pymc as pm
+
+    model = build_fatigue_model(model_inputs, joint=joint, anchor_feature=anchor_feature)
+
+    model_coords, model_dims = coords_and_dims_for_inferencedata(model)
+
+    with model:
+        trace = pm.sample(
+            draws=draws,
+            tune=tune,
+            chains=chains,
+            target_accept=target_accept,
+            return_inferencedata=False,
+            compute_convergence_checks=False,
+            progressbar=True,
+        )
+
+    observed_names = {rv.name for rv in model.observed_RVs}
+    posterior_arrays = {}
+    for name in trace.varnames:
+        if name in observed_names or name not in model_dims:
+            continue
+        arr = np.asarray(trace.get_values(name, combine=False))
+        n_var = len(model_dims[name])
+        sample_shape = arr.shape[: arr.ndim - n_var]
+        if arr.ndim == n_var:
+            # a single chain/draw collapsed; promote to (1, 1, *shape)
+            arr = arr[None, None, ...]
+            sample_shape = (1, 1)
+        elif len(sample_shape) == 1:
+            # one sample axis -> treat as draws, prepend chain=1
+            arr = arr[None, ...]
+            sample_shape = (1, sample_shape[0])
+        var_coords = {"chain": np.arange(sample_shape[0]), "draw": np.arange(sample_shape[1])}
+        for i, dname in enumerate(model_dims[name]):
+            var_coords[dname] = model_coords[dname]
+        posterior_arrays[name] = xr.DataArray(
+            arr, dims=["chain", "draw"] + model_dims[name], coords=var_coords
+        )
+
+    idata = xr.Dataset(posterior_arrays)
+
+    return model, idata
+
+
+# ---------------------------------------------------------------------------
+# CLI entry point
+# ---------------------------------------------------------------------------
+
+DEFAULT_FEATURE_COLS: List[str] = [
+    "stride_mean",
+    "stride_median",
+    "stride_max",
+    "steps_total",
+    "cadence_spm",
+    "knee_left_mean",
+    "knee_right_mean",
+    "knee_flexion_range",
+    "hip_orient_mean_abs",
+    "turning_mean_abs",
+    "midhip_speed_mean",
+    "midhip_speed_max",
+]
+
+
+def run_fatigue_model(
+    feature_cols: List[str] = DEFAULT_FEATURE_COLS,
+    draws: int = 500,
+    tune: int = 500,
+    chains: int = 4,
+    target_accept: float = 0.9,
+    joint: bool = False,
+    anchor_feature: Optional[str] = "midhip_speed_mean",
+    out_dir: Optional[str] = None,
+    holdout_seed: Optional[int] = None,
+    plot_path: Optional[str] = None,
+) -> str:
+    """Phase 2 — load features, hold out one random sample, build the hierarchical
+    Bayesian model, run NUTS, persist the InferenceData trace to NetCDF, and generate
+    a fatigue-shift plot for the held-out event.
+
+    Args:
+        holdout_seed: Random seed for reproducible holdout selection (None = random).
+        plot_path: Output path for the fatigue-shift PNG.  Defaults to
+            ``fatigue_shift_holdout.png`` in the current working directory.
+    """
+    try:
+        import arviz as az
+    except ImportError as exc:
+        raise ImportError("arviz is required to save the trace.") from exc
+
+    out_dir = out_dir or os.path.join(_ROOT, "models")
+    os.makedirs(out_dir, exist_ok=True)
+
+    # ------------------------------------------------------------------ #
+    # 1. Load & clean feature data                                        #
+    # ------------------------------------------------------------------ #
+    frames: List[pl.DataFrame] = []
+    for match_id in MATCH_IDS:
+        p = os.path.join(FEATURES_CACHE, f"{match_id}_fatigue_features.parquet")
+        if not os.path.exists(p):
+            print(f"[!] Feature parquet missing for {match_id}: {p}")
+            continue
+        frames.append(pl.read_parquet(p))
+    if not frames:
+        raise FileNotFoundError("No feature parquets found to model.")
+
+    df = pl.concat(frames)
+    print(f"[*] Loaded {len(df):,} combined feature rows across {df['match_id'].n_unique()} matches.")
+
+    # Drop rows with missing feature values (PyMC cannot handle NaN observations).
+    before = len(df)
+    df = df.drop_nulls(subset=feature_cols)
+    after = len(df)
+    if after < before:
+        print(f"[!] Dropped {before - after} rows with missing feature values ({after} remain).")
+
+    # ------------------------------------------------------------------ #
+    # 2. Hold out ONE random event row                                    #
+    # ------------------------------------------------------------------ #
+    rng = np.random.default_rng(holdout_seed)
+    holdout_idx = int(rng.integers(0, len(df)))
+    holdout_row: pl.DataFrame = df[holdout_idx]            # 1-row DataFrame
+    train_df: pl.DataFrame = df.with_row_index("__i__").filter(
+        pl.col("__i__") != holdout_idx
+    ).drop("__i__")
+
+    print(
+        f"[*] Held out row {holdout_idx}: "
+        f"player_id={holdout_row['player_id'][0]}  "
+        f"match_id={holdout_row['match_id'][0]}  "
+        f"event_subtype={holdout_row['event_subtype'][0]}  "
+        f"minute_start={holdout_row['minute_start'][0] if 'minute_start' in holdout_row.columns else 'N/A'}"
+    )
+    print(f"[*] Training on {len(train_df):,} rows (holdout excluded).")
+
+    # ------------------------------------------------------------------ #
+    # 3. Build model on training data & run NUTS                         #
+    # ------------------------------------------------------------------ #
+    model_inputs = _to_model_inputs(train_df, feature_cols)
+    model, trace = run_inference(
+        model_inputs,
+        draws=draws,
+        tune=tune,
+        chains=chains,
+        target_accept=target_accept,
+        joint=joint,
+        anchor_feature=anchor_feature,
+    )
+
+    trace_path = os.path.join(out_dir, f"fatigue_trace{'_joint' if joint else ''}.nc")
+    trace.to_netcdf(trace_path)
+    print(f"[✓] Wrote InferenceData trace -> {trace_path}")
+
+    # Summary of the fatigue slope (primary quantity of interest).
+    try:
+        summary = az.summary(trace, var_names=["beta_p"], round_to=3)
+        print(summary.to_string())
+    except Exception:
+        pass
+
+    # ------------------------------------------------------------------ #
+    # 4. Fatigue-shift plot for the held-out event                       #
+    # ------------------------------------------------------------------ #
+    out_png = plot_path or os.path.join(os.getcwd(), "fatigue_shift_holdout.png")
+    plot_fatigue_shift(holdout_row, model_inputs, trace, feature_cols, out_png)
+
+    return trace_path
+
+
+# ---------------------------------------------------------------------------
+# Fatigue-shift inference & visualisation for the held-out event
+# ---------------------------------------------------------------------------
+
+def _compute_holdout_fatigue_factor(
+    holdout_row: pl.DataFrame,
+    model_inputs: Dict[str, Any],
+    trace,
+    feature_cols: List[str],
+    anchor_feature: str = "midhip_speed_mean",
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Return (baseline_f, event_f) posterior samples for the held-out event.
+
+    *Baseline* is the latent fatigue sampled from the global hyperprior
+    at the held-out event's match progress (the prior predictive for a new,
+    unseen event at that minute).
+
+    *Event-adjusted* fatigue incorporates the held-out event's observed feature
+    values via the posterior factor loadings (phi) and intercepts (lam):
+
+        f_event = f_baseline + sum_k[ phi_k * (y_k_obs - lam_k) ] / sum_k[phi_k^2]
+
+    This is the posterior least-squares projection of the observation onto the
+    fatigue axis — essentially a likelihood-weighted update given the new data.
+
+    Returns two flat 1-D arrays of posterior samples (n_chains * n_draws each).
+    """
+    # ---- posterior samples (flatten chain × draw) ----
+    def _flat(da) -> np.ndarray:
+        arr = np.asarray(da)
+        return arr.reshape(-1, *arr.shape[2:])
+
+    alpha_p = _flat(trace["alpha_p"])   # (S, n_players)
+    beta_p  = _flat(trace["beta_p"])    # (S, n_players)
+    phi     = _flat(trace["phi"])       # (S, n_features)
+    lam     = _flat(trace["lam"])       # (S, n_features)
+
+    # Match progress for the held-out event.
+    if "minute_start" in holdout_row.columns and holdout_row["minute_start"][0] is not None:
+        t = float(holdout_row["minute_start"][0]) / 90.0
+    else:
+        t = 0.5  # fallback: mid-match
+
+    # ---- Baseline fatigue: prior predictive at time t ----
+    # We draw from the global hyperprior: Normal(mu=0, sigma=1) for alpha and beta.
+    S = alpha_p.shape[0]
+    rng = np.random.default_rng(42)
+    baseline_alpha = rng.normal(0.0, 1.0, size=S)
+    baseline_beta  = rng.normal(0.0, 0.5, size=S)
+    baseline_f     = baseline_alpha + baseline_beta * t   # (S,)
+
+    # ---- Event-adjusted fatigue ----
+    # Standardize the held-out features using the training mean/std.
+    y_mean = model_inputs["y_mean"]   # (n_features,)
+    y_std  = model_inputs["y_std"]    # (n_features,)
+
+    y_obs_raw = np.array(
+        [float(holdout_row[col][0]) if holdout_row[col][0] is not None else np.nan
+         for col in feature_cols],
+        dtype=np.float64,
+    )
+    y_obs = (y_obs_raw - y_mean) / y_std  # (n_features,) standardised
+
+    # For each posterior sample, project the observation onto the fatigue axis.
+    # residual_k = y_obs_k - lam_k  =>  (S, n_features)
+    residual = y_obs[None, :] - lam           # broadcast over samples
+
+    # Projection weight: phi_k / sum(phi_k^2)
+    phi_sq_sum = np.sum(phi ** 2, axis=1, keepdims=True)   # (S, 1)
+    phi_sq_sum = np.where(phi_sq_sum == 0, 1.0, phi_sq_sum)
+
+    # event_delta: how much the observed features shift the fatigue estimate
+    event_delta = np.sum(phi * residual, axis=1) / phi_sq_sum[:, 0]  # (S,)
+
+    # Combine with the global-prior baseline at this time.
+    event_f = baseline_f + event_delta   # (S,)
+
+    return baseline_f, event_f
+
+
+def plot_fatigue_shift(
+    holdout_row: pl.DataFrame,
+    model_inputs: Dict[str, Any],
+    trace,
+    feature_cols: List[str],
+    out_path: str,
+    anchor_feature: str = "midhip_speed_mean",
+) -> None:
+    """Generate and save the fatigue-shift plot for the held-out event.
+
+    The figure shows three panels:
+    - Panel 1 (left): KDE of the baseline vs event-adjusted fatigue distributions.
+    - Panel 2 (centre): Bar chart of the held-out event's standardised feature
+      values (z-scores) with posterior factor loadings φ overlaid (secondary axis).
+    - Panel 3 (right): Signed per-feature fatigue contribution (φ_mean × z),
+      coloured by direction — positive = toward fatigue, negative = toward freshness.
+      Error bars reflect φ uncertainty (φ_std × |z|).
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import matplotlib.gridspec as gridspec
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
+    from scipy.stats import gaussian_kde
+
+    baseline_f, event_f = _compute_holdout_fatigue_factor(
+        holdout_row, model_inputs, trace, feature_cols, anchor_feature
+    )
+
+    # ---- Collect metadata for the title ----
+    player_id  = holdout_row["player_id"][0]
+    match_id   = holdout_row["match_id"][0]
+    event_sub  = holdout_row["event_subtype"][0] if "event_subtype" in holdout_row.columns else "N/A"
+    minute_val = holdout_row["minute_start"][0] if "minute_start" in holdout_row.columns else None
+    minute_str = f"min {minute_val:.0f}" if minute_val is not None else "mid-match"
+
+    # ---- Posterior phi samples ----
+    def _flat(da) -> np.ndarray:
+        arr = np.asarray(da)
+        return arr.reshape(-1, *arr.shape[2:])
+
+    phi_post = _flat(trace["phi"])     # (S, n_features)
+    phi_mean = phi_post.mean(axis=0)   # (n_features,)
+    phi_std  = phi_post.std(axis=0)    # (n_features,)
+
+    # ---- Standardised feature values ----
+    y_mean = model_inputs["y_mean"]
+    y_std  = model_inputs["y_std"]
+    y_obs_raw = np.array(
+        [float(holdout_row[col][0]) if holdout_row[col][0] is not None else np.nan
+         for col in feature_cols],
+        dtype=np.float64,
+    )
+    y_obs_z = (y_obs_raw - y_mean) / y_std  # (n_features,)
+
+    # ---- Per-feature fatigue contribution: φ_mean × z ----
+    contrib      = phi_mean * y_obs_z          # (n_features,) signed contribution
+    contrib_err  = phi_std  * np.abs(y_obs_z)  # uncertainty from φ posterior spread
+
+    # ------------------------------------------------------------------ #
+    # Figure layout: three panels                                         #
+    # ------------------------------------------------------------------ #
+    BASELINE_COL  = "#58a6ff"   # blue  — fresh / baseline
+    EVENT_COL     = "#f78166"   # salmon — above-avg / fatigued direction
+    FRESH_COL     = "#58a6ff"   # blue  — freshness contribution
+    FATIGUE_COL   = "#f78166"   # salmon — fatigue contribution
+    NEUTRAL_COL   = "#8b949e"   # neutral gray — baseline KDE (pairs w/ blue & salmon)
+    LOADING_COL   = "#3fb950"   # green — phi dots
+    GRID_COL      = "#21262d"
+    TEXT_COL      = "#c9d1d9"
+    TITLE_COL     = "#e6edf3"
+    BG_PANEL      = "#161b22"
+    BG_FIG        = "#0d1117"
+
+    fig = plt.figure(figsize=(20, 6), facecolor=BG_FIG)
+    gs  = gridspec.GridSpec(1, 3, figure=fig, wspace=0.38, width_ratios=[1.1, 1.3, 1.0])
+
+    ax_kde  = fig.add_subplot(gs[0])
+    ax_feat = fig.add_subplot(gs[1])
+    ax_cont = fig.add_subplot(gs[2])
+
+    def _style_ax(ax):
+        ax.set_facecolor(BG_PANEL)
+        ax.tick_params(colors=TEXT_COL)
+        ax.xaxis.label.set_color(TEXT_COL)
+        ax.yaxis.label.set_color(TEXT_COL)
+        ax.title.set_color(TITLE_COL)
+        for spine in ax.spines.values():
+            spine.set_edgecolor("#30363d")
+
+    for ax in (ax_kde, ax_feat, ax_cont):
+        _style_ax(ax)
+
+    n_feat      = len(feature_cols)
+    x_pos       = np.arange(n_feat)
+    short_labels = [c.replace("_mean", "").replace("_", "\n") for c in feature_cols]
+
+    # ==================================================================
+    # Panel 1: KDE — baseline vs event-adjusted fatigue
+    # ==================================================================
+    all_vals = np.concatenate([baseline_f, event_f])
+    x_lo, x_hi = all_vals.min() - 0.5, all_vals.max() + 0.5
+    xs = np.linspace(x_lo, x_hi, 400)
+
+    kde_base  = gaussian_kde(baseline_f, bw_method=0.3)
+    kde_event = gaussian_kde(event_f,    bw_method=0.3)
+
+    shift     = np.median(event_f) - np.median(baseline_f)
+    shift_pct = abs(shift / (np.median(baseline_f) if abs(np.median(baseline_f)) > 1e-6 else 1.0)) * 100
+    direction = "↑ more fatigued" if shift > 0 else "↓ less fatigued"
+
+    # Baseline KDE is neutral; event-adjusted KDE is blue when the shift is
+    # negative (less fatigued) and salmon when the shift is positive (more fatigued).
+    event_col = BASELINE_COL if shift < 0 else EVENT_COL
+
+    ax_kde.fill_between(xs, kde_base(xs),  alpha=0.25, color=NEUTRAL_COL)
+    ax_kde.fill_between(xs, kde_event(xs), alpha=0.25, color=event_col)
+    ax_kde.plot(xs, kde_base(xs),  color=NEUTRAL_COL, lw=2)
+    ax_kde.plot(xs, kde_event(xs), color=event_col,    lw=2)
+    ax_kde.axvline(np.median(baseline_f), color=NEUTRAL_COL, lw=1.2, ls="--", alpha=0.7)
+    ax_kde.axvline(np.median(event_f),    color=event_col,    lw=1.2, ls="--", alpha=0.7)
+
+    ax_kde.set_title(
+        f"Fatigue Distribution Shift\n"
+        f"Player {player_id} · {event_sub} · {minute_str}",
+        fontsize=10, pad=10,
+    )
+    ax_kde.set_xlabel("Latent Fatigue (std. units)", fontsize=10)
+    ax_kde.set_ylabel("Posterior Density", fontsize=10)
+    ax_kde.yaxis.grid(True, color=GRID_COL, lw=0.6)
+    ax_kde.set_axisbelow(True)
+    ax_kde.legend(
+        handles=[
+            Line2D([0], [0], color=NEUTRAL_COL, lw=2, label="Baseline prior"),
+            Line2D([0], [0], color=event_col,   lw=2, label="Event-adjusted"),
+        ],
+        fontsize=9, facecolor="#21262d", edgecolor="#30363d", labelcolor=TEXT_COL,
+    )
+    ax_kde.text(
+        0.97, 0.97,
+        f"Median shift: {shift:+.3f}\n{direction}\n({shift_pct:.1f}%)",
+        transform=ax_kde.transAxes, ha="right", va="top", fontsize=9,
+        color=TITLE_COL,
+        bbox=dict(boxstyle="round,pad=0.4", facecolor="#21262d", edgecolor="#30363d", alpha=0.9),
+    )
+
+    # ==================================================================
+    # Panel 2: Feature z-scores + φ loadings (secondary axis)
+    # ==================================================================
+    bar_colors = [EVENT_COL if v > 0 else BASELINE_COL for v in y_obs_z]
+    ax_feat.bar(x_pos, y_obs_z, color=bar_colors, alpha=0.7, zorder=3, width=0.6)
+    ax_feat.axhline(0, color="#30363d", lw=0.8)
+
+    ax2 = ax_feat.twinx()
+    ax2.set_facecolor(BG_PANEL)
+    ax2.tick_params(colors=TEXT_COL)
+    ax2.yaxis.label.set_color(TEXT_COL)
+    ax2.spines["right"].set_edgecolor("#30363d")
+    for sp in ["top", "left", "bottom"]:
+        ax2.spines[sp].set_edgecolor("#30363d")
+    ax2.errorbar(
+        x_pos, phi_mean, yerr=phi_std,
+        fmt="o", color=LOADING_COL, ms=5, lw=1.5, elinewidth=1,
+        capsize=3, zorder=5, label="φ (loading ± 1σ)",
+    )
+    ax2.axhline(0, color=LOADING_COL, lw=0.6, ls=":", alpha=0.5)
+    ax2.set_ylabel("Factor Loading φ (posterior mean ± 1σ)", fontsize=9)
+
+    ax_feat.set_xticks(x_pos)
+    ax_feat.set_xticklabels(short_labels, fontsize=7, ha="center")
+    ax_feat.set_xlabel("Feature", fontsize=10)
+    ax_feat.set_ylabel("Standardised Feature Value (z)", fontsize=10)
+    ax_feat.set_title("Feature z-scores & Factor Loadings φ", fontsize=10, pad=10)
+    ax_feat.yaxis.grid(True, color=GRID_COL, lw=0.6)
+    ax_feat.set_axisbelow(True)
+    ax2.legend(
+        fontsize=9, facecolor="#21262d", edgecolor="#30363d",
+        labelcolor=TEXT_COL, loc="upper right",
+    )
+
+    # ==================================================================
+    # Panel 3: Signed fatigue contribution  φ_mean × z  per feature
+    # ==================================================================
+    cont_colors = [FATIGUE_COL if v > 0 else FRESH_COL for v in contrib]
+    ax_cont.barh(
+        x_pos, contrib, xerr=contrib_err,
+        color=cont_colors, alpha=0.8, height=0.6,
+        error_kw=dict(ecolor="#8b949e", lw=1.0, capsize=3),
+        zorder=3,
+    )
+    ax_cont.axvline(0, color="#8b949e", lw=1.0, zorder=4)
+
+    # Sort labels bottom-to-top to match horizontal bar chart orientation.
+    ax_cont.set_yticks(x_pos)
+    ax_cont.set_yticklabels(
+        [c.replace("_mean", "").replace("_", " ") for c in feature_cols],
+        fontsize=8,
+    )
+    ax_cont.tick_params(axis="y", colors=TEXT_COL)
+    ax_cont.tick_params(axis="x", colors=TEXT_COL)
+    ax_cont.set_xlabel("Fatigue Contribution  (φ × z)", fontsize=10)
+    ax_cont.set_title("Per-feature Fatigue Contribution\n(+ = toward fatigue, − = toward freshness)", fontsize=10, pad=10)
+    ax_cont.xaxis.grid(True, color=GRID_COL, lw=0.6)
+    ax_cont.set_axisbelow(True)
+
+    # Net contribution annotation
+    net = float(np.sum(contrib))
+    net_dir = "net fatigued" if net > 0 else "net fresh"
+    ax_cont.text(
+        0.97, 0.03,
+        f"Net: {net:+.3f} ({net_dir})",
+        transform=ax_cont.transAxes, ha="right", va="bottom", fontsize=9,
+        color=TITLE_COL,
+        bbox=dict(boxstyle="round,pad=0.4", facecolor="#21262d", edgecolor="#30363d", alpha=0.9),
+    )
+
+    # Legend for contribution colours
+    ax_cont.legend(
+        handles=[
+            Patch(facecolor=FATIGUE_COL, alpha=0.8, label="→ fatigue"),
+            Patch(facecolor=FRESH_COL,   alpha=0.8, label="→ freshness"),
+        ],
+        fontsize=9, facecolor="#21262d", edgecolor="#30363d",
+        labelcolor=TEXT_COL, loc="upper left",
+    )
+
+    # ==================================================================
+    # Super-title & save
+    # ==================================================================
+    fig.suptitle(
+        "SkillCorner Fatigue Model — Holdout Event Inference",
+        fontsize=13, color=TITLE_COL, y=1.02, fontweight="bold",
+    )
+
+    plt.savefig(out_path, dpi=150, bbox_inches="tight", facecolor=fig.get_facecolor())
+    plt.close(fig)
+    print(f"[✓] Fatigue-shift plot saved -> {out_path}")
+
+
+def main() -> None:
+    """Run the Phase 2 hierarchical Bayesian fatigue model (PyMC).
+
+    Holds out one random event, trains on the remainder, runs NUTS inference,
+    and produces a fatigue-shift plot for the held-out sample.
+
+    Expects feature Parquet files to already exist in FEATURES_DIR
+    (produced by ``feature_eng.py``).
+    """
+    try:
+        run_fatigue_model(
+            draws=100,
+            tune=100,
+            chains=4,
+            holdout_seed=None,   # fully random each run; set an int for reproducibility
+            plot_path=os.path.join(os.getcwd(), "fatigue_shift_holdout.png"),
+        )
+    except ImportError as exc:
+        print(f"[!] Skipping Phase 2 (missing dependency): {exc}")
+
+
+if __name__ == "__main__":
+    main()

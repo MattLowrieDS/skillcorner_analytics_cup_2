@@ -1,0 +1,381 @@
+"""
+SkillCorner Analytics Cup 2 — Hierarchical Bayesian Fatigue Prediction
+=====================================================================
+
+Implements the feature-engineering and Bayesian model documented in
+``IMPLEMENTATION_PLAN.md``:
+
+* Phase 1 — streaming per-event biomechanical feature extraction for the two
+  pose-enabled matches (``1925299`` and ``1996435``), restricted to
+  ``off_ball_run`` events (``event_type_id == 1``).
+* Phase 2 — hierarchical Bayesian fatigue model (PyMC) with partial pooling
+  event → player → match and a latent per-player fatigue trajectory.
+
+Constraints honoured (from AGENTS.md / IMPLEMENTATION_PLAN.md):
+  * Never load an entire match into memory — byte-offset seeking reads only
+    the frames inside each event window.
+  * Joints filtered by ``p90_mae_cm`` (``max_error_cm=20``) before any
+    fine-grained biomechanical metric.
+  * Joint ``z`` is centroid-relative — never used for jump/elevation metrics.
+  * Undetected / null-joint frames handled gracefully.
+
+Outputs are written to ``data/features/`` as Parquet (Polars).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import platform
+import sys
+from dataclasses import dataclass
+from typing import Any, Dict, Final, List, Optional, Tuple
+
+import numpy as np
+import polars as pl
+
+# Force PyTensor to use macOS's native Apple Clang C++ compiler instead of Conda's
+# bundled compiler toolchain. On Intel Macs with newer macOS versions, Conda's
+# clang/linker flags often conflict with Apple's system linker (causing garbled
+# linker errors like "library imit=] is not found" during lazylinker compilation).
+# Note: This must be set BEFORE importing pymc or pytensor so PyTensor reads the
+# configuration during initialization.
+if sys.platform == "darwin" and platform.machine() == "x86_64":
+    os.environ.setdefault("PYTENSOR_FLAGS", "cxx=/usr/bin/clang++")
+
+_ROOT = os.path.dirname(os.path.abspath(__file__))
+_POSEVIZ_PATH = os.path.join(_ROOT, "skillcorner_pose_viz")
+if _POSEVIZ_PATH not in sys.path:
+    sys.path.insert(0, _POSEVIZ_PATH)
+
+from skillcorner_pose_viz.constants import ALL_JOINTS  # noqa: E402
+from skillcorner_pose_viz.data_loading import (  # noqa: E402
+    get_line_offsets,
+    load_player_team_map,
+    load_pose_data,
+)
+from skillcorner_pose_viz.metrics import (  # noqa: E402
+    compute_hip_orientation,
+    compute_knee_angles,
+    compute_num_steps,
+    compute_stride_length,
+    compute_turning_velocity,
+)
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+# The 2 match IDs in the dataset that have body pose data
+MATCH_IDS: Final[Tuple[str, str]] = ("1925299", "1996435")
+POSE_FPS: Final[float] = 25.0
+MAX_ERROR_CM: Final[float] = 20.0
+
+FEATURES_CACHE = os.path.join(_ROOT, ".cache", "features")
+
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+def _nanmean(x: np.ndarray) -> float:
+    x = np.asarray(x, dtype=np.float64)
+    if x.size == 0 or not np.any(~np.isnan(x)):
+        return float("nan")
+    return float(np.nanmean(x))
+
+
+def _nanmedian(x: np.ndarray) -> float:
+    x = np.asarray(x, dtype=np.float64)
+    if x.size == 0 or not np.any(~np.isnan(x)):
+        return float("nan")
+    return float(np.nanmedian(x))
+
+
+def _nanmax(x: np.ndarray) -> float:
+    x = np.asarray(x, dtype=np.float64)
+    if x.size == 0 or not np.any(~np.isnan(x)):
+        return float("nan")
+    return float(np.nanmax(x))
+
+
+def _midhip_speed_mps(joint_trajectories: Dict[str, np.ndarray]) -> Tuple[float, float]:
+    """Mean / max horizontal midHip speed (m/s) via finite differences."""
+    mh = joint_trajectories.get("midHip")
+    if mh is None:
+        return float("nan"), float("nan")
+    mh = np.asarray(mh, dtype=np.float64)
+    n = len(mh)
+    if n < 2:
+        return float("nan"), float("nan")
+    valid = ~np.isnan(mh[:, 0]) & ~np.isnan(mh[:, 1])
+    speeds = np.full(n, np.nan, dtype=np.float64)
+    if np.sum(valid) >= 2:
+        idx = np.where(valid)[0]
+        dt = np.diff(idx) / POSE_FPS
+        dt = np.where(dt == 0, 1.0 / POSE_FPS, dt)
+        dist = np.sqrt(
+            np.diff(mh[idx, 0]) ** 2 + np.diff(mh[idx, 1]) ** 2
+        )
+        inst = dist / dt
+        speeds[idx[1:]] = inst
+        speeds[idx[0]] = inst[0] if len(inst) > 0 else np.nan
+    valid_speeds = speeds[~np.isnan(speeds)]
+    if valid_speeds.size == 0:
+        return float("nan"), float("nan")
+    return float(np.mean(valid_speeds)), float(np.max(valid_speeds))
+
+
+def _flexion_range(knee: Dict[str, np.ndarray]) -> float:
+    """Range of motion (max - min) across left & right flexion angles."""
+    vals = []
+    for side in ("left", "right"):
+        a = np.asarray(knee.get(side, np.array([])), dtype=np.float64)
+        a = a[~np.isnan(a)]
+        if a.size:
+            vals.append(a)
+    if not vals:
+        return float("nan")
+    all_vals = np.concatenate(vals)
+    return float(np.nanmax(all_vals) - np.nanmin(all_vals))
+
+
+@dataclass
+class EventWindow:
+    match_id: str
+    event_index: int
+    player_id: int
+    team_id: Optional[int]
+    period: int
+    minute_start: float
+    duration_s: float
+    event_subtype: str
+    start_frame: int
+    num_frames: int
+
+
+def _build_player_trajectories(
+    all_players_frames: List[List[Dict[str, Any]]],
+) -> Dict[int, Dict[str, List[List[float]]]]:
+    """Group all_players_frames into per-player joint trajectories.
+
+    Returns {player_id: {joint_name: [[x,y,z], ...]}} with NaN where a joint
+    was missing/filtered in a given frame.
+    """
+    trajectories: Dict[int, Dict[str, List[List[float]]]] = {}
+    for frame_players in all_players_frames:
+        for p in frame_players:
+            pid = p.get("player_id")
+            if pid is None:
+                continue
+            traj = trajectories.setdefault(pid, {j: [] for j in ALL_JOINTS})
+            joints = p.get("joints") or {}
+            for jname in ALL_JOINTS:
+                xyz = joints.get(jname)
+                if xyz is None:
+                    traj[jname].append([np.nan, np.nan, np.nan])
+                else:
+                    traj[jname].append([float(xyz[0]), float(xyz[1]), float(xyz[2])])
+    return trajectories
+
+
+def _trajectories_to_arrays(
+    trajectories: Dict[int, Dict[str, List[List[float]]]],
+) -> Dict[int, Dict[str, np.ndarray]]:
+    return {
+        pid: {j: np.asarray(v, dtype=np.float64) for j, v in trajs.items()}
+        for pid, trajs in trajectories.items()
+    }
+
+
+def _coverage(trajectories: Dict[int, Dict[str, List[List[float]]]]) -> Dict[int, float]:
+    """Fraction of frames with at least one valid joint per player."""
+    cov: Dict[int, float] = {}
+    n_frames = None
+    for pid, trajs in trajectories.items():
+        first = next(iter(trajs.values()), None)
+        if first is None:
+            cov[pid] = float("nan")
+            continue
+        n_frames = len(first)
+        arr = np.asarray([trajs[j] for j in ALL_JOINTS if j in trajs], dtype=np.float64)
+        # valid frame = at least one joint with non-NaN x
+        valid = np.any(~np.isnan(arr[:, :, 0]), axis=0)
+        cov[pid] = float(np.mean(valid)) if n_frames else float("nan")
+    return cov
+
+
+def compute_player_features(
+    joint_trajectories: Dict[str, np.ndarray],
+) -> Dict[str, float]:
+    """Compute all biomechanical feature statistics for one player window."""
+    feats: Dict[str, float] = {}
+
+    # Stride length (m)
+    stride = compute_stride_length(joint_trajectories)
+    feats["stride_mean"] = _nanmean(stride)
+    feats["stride_median"] = _nanmedian(stride)
+    feats["stride_max"] = _nanmax(stride)
+
+    # Steps & cadence
+    total_steps, _step_frames, mean_spm = compute_num_steps(joint_trajectories)
+    feats["steps_total"] = float(total_steps)
+    feats["cadence_spm"] = float(mean_spm)
+
+    # Knee flexion angles (deg)
+    knee = compute_knee_angles(joint_trajectories, angle_convention="flexion")
+    feats["knee_left_mean"] = _nanmean(knee.get("left", np.array([])))
+    feats["knee_right_mean"] = _nanmean(knee.get("right", np.array([])))
+    feats["knee_flexion_range"] = _flexion_range(knee)
+
+    # Hip / pelvic orientation (deg)
+    hip_orient = compute_hip_orientation(joint_trajectories)
+    feats["hip_orient_mean_abs"] = _nanmean(np.abs(hip_orient))
+
+    # Turning velocity (deg/s, absolute)
+    turning = compute_turning_velocity(joint_trajectories, absolute=True)
+    feats["turning_mean_abs"] = _nanmean(turning)
+
+    # midHip speed (m/s)
+    mh_mean, mh_max = _midhip_speed_mps(joint_trajectories)
+    feats["midhip_speed_mean"] = mh_mean
+    feats["midhip_speed_max"] = mh_max
+
+    return feats
+
+
+def extract_event_features(
+    jsonl_path: str,
+    match_id: str,
+    event_index: int,
+    row: Dict[str, Any],
+    team_map: Dict[int, int],
+    offsets: Optional[np.ndarray],
+) -> List[Dict[str, Any]]:
+    """Extract feature rows for every detected player in one event window."""
+    start_frame = int(row["frame_start"])
+    end_frame = int(row["frame_end"])
+    num_frames = end_frame - start_frame + 1
+
+    data = load_pose_data(
+        jsonl_path,
+        start_frame=start_frame,
+        num_frames=num_frames,
+        all_players=True,
+        max_error_cm=MAX_ERROR_CM,
+        offsets=offsets,
+    )
+
+    all_players_frames: List[List[Dict[str, Any]]] = data.get("all_players_frames", [])
+    if not all_players_frames:
+        return []
+
+    trajectories = _build_player_trajectories(all_players_frames)
+    traj_arrays = _trajectories_to_arrays(trajectories)
+    coverage = _coverage(trajectories)
+
+    rows: List[Dict[str, Any]] = []
+    event_subtype = str(row.get("event_subtype", "") or "")
+    duration_s = float(row.get("duration", 0.0) or 0.0)
+    minute_start = float(row.get("minute_start", 0.0) or 0.0)
+    period = int(row.get("period", 0) or 0)
+
+    for pid, jt in traj_arrays.items():
+        feats = compute_player_features(jt)
+        rows.append({
+            "match_id": match_id,
+            "player_id": int(pid),
+            "team_id": team_map.get(int(pid)),
+            "event_index": event_index,
+            "period": period,
+            "minute_start": minute_start,
+            "duration_s": duration_s,
+            "event_subtype": event_subtype,
+            "start_frame": start_frame,
+            "num_frames": num_frames,
+            "coverage": coverage.get(int(pid), float("nan")),
+            **feats,
+        })
+
+    return rows
+
+
+def build_features_for_match(
+    match_id: str,
+    opendata_dir: str,
+    raw_dir: str,
+    force_rebuild_index: bool = False,
+) -> pl.DataFrame:
+    """Stream-extract features for all off_ball_run events in one match."""
+    if match_id not in MATCH_IDS:
+        raise ValueError(f"Match {match_id} is not in the allowed set {MATCH_IDS}")
+
+    jsonl_path = os.path.join(raw_dir, f"{match_id}.jsonl")
+    events_path = os.path.join(
+        opendata_dir, "opendata", "data", "matches", match_id, f"{match_id}_dynamic_events.csv"
+    )
+
+    team_map = load_player_team_map(opendata_dir, match_id)
+
+    offsets = get_line_offsets(jsonl_path, force_rebuild=force_rebuild_index)
+
+    # Read events lazily with Polars, filter to off_ball_run (event_type_id == 1).
+    events = pl.read_csv(events_path)
+    off_ball = events.filter(pl.col("event_type_id") == 1).sort("frame_start")
+
+    all_rows: List[Dict[str, Any]] = []
+    for event_index, row in enumerate(off_ball.iter_rows(named=True)):
+        rows = extract_event_features(
+            jsonl_path, match_id, event_index, row, team_map, offsets
+        )
+        all_rows.extend(rows)
+
+    if not all_rows:
+        return pl.DataFrame()
+
+    df = pl.DataFrame(all_rows)
+    # Stable, indexed key order.
+    df = df.sort(["match_id", "player_id", "event_index"])
+    return df
+
+
+def persist_features(df: pl.DataFrame, match_id: str) -> str:
+    os.makedirs(FEATURES_CACHE, exist_ok=True)
+    out_path = os.path.join(FEATURES_CACHE, f"{match_id}_fatigue_features.parquet")
+    df.write_parquet(out_path)
+    return out_path
+
+def main() -> None:
+    """Build features for both pose-enabled matches and persist to Parquet.
+
+    This is the standalone entry point for feature engineering. The Phase 2
+    hierarchical Bayesian model (PyMC) lives in fatigue_prediction.py and is
+    run separately by calling its ``main()``.
+    """
+    os.makedirs(FEATURES_CACHE, exist_ok=True)
+
+    for match_id in MATCH_IDS:
+        out_path = os.path.join(FEATURES_CACHE, f"{match_id}_fatigue_features.parquet")
+        if os.path.exists(out_path):
+            print(f"[*] Feature parquet already exists for {match_id}: {out_path} (skipping extraction)")
+            continue
+        print(f"[*] Building fatigue features for match {match_id} ...")
+        df = build_features_for_match(
+            match_id,
+            opendata_dir=_ROOT,
+            raw_dir=os.path.join(_ROOT, "raw"),
+        )
+        if df.is_empty():
+            print(f"[!] No feature rows produced for match {match_id}")
+            continue
+        out_path = persist_features(df, match_id)
+        print(f"[✓] Wrote {len(df):,} feature rows -> {out_path}")
+
+    print("[*] Feature engineering complete.")
+
+
+if __name__ == "__main__":
+    main()
+
+
+
