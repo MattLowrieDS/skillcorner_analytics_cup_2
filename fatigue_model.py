@@ -822,7 +822,7 @@ def plot_fatigue_shift(
     ax_kde.set_axisbelow(True)
     ax_kde.legend(
         handles=[
-            Line2D([0], [0], color=NEUTRAL_COL, lw=2, label="Baseline prior"),
+            Line2D([0], [0], color=NEUTRAL_COL, lw=2, label="Global baseline prior"),
             Line2D([0], [0], color=event_col,   lw=2, label="Event-adjusted"),
         ],
         fontsize=9, facecolor="#21262d", edgecolor="#30363d", labelcolor=TEXT_COL,
