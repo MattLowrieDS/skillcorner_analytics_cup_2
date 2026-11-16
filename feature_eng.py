@@ -19,7 +19,7 @@ Constraints honoured (from AGENTS.md / IMPLEMENTATION_PLAN.md):
   * Joint ``z`` is centroid-relative — never used for jump/elevation metrics.
   * Undetected / null-joint frames handled gracefully.
 
-Outputs are written to ``data/features/`` as Parquet (Polars).
+Outputs are written to ``.cache/features/`` as Parquet (Polars).
 """
 
 from __future__ import annotations
@@ -60,6 +60,11 @@ from skillcorner_pose_viz.metrics import (  # noqa: E402
     compute_num_steps,
     compute_stride_length,
     compute_turning_velocity,
+)
+
+from tracking_workload import (  # noqa: E402
+    get_cum_distance,
+    get_or_build_cumulative_distance_table,
 )
 
 # ---------------------------------------------------------------------------
@@ -205,6 +210,19 @@ def _coverage(trajectories: Dict[int, Dict[str, List[List[float]]]]) -> Dict[int
     return cov
 
 
+def _coverage_single(joint_trajectories: Dict[str, np.ndarray]) -> float:
+    """Fraction of frames with at least one valid (non-NaN) joint for a player trajectory."""
+    first = next(iter(joint_trajectories.values()), None)
+    if first is None or len(first) == 0:
+        return float("nan")
+    n_frames = len(first)
+    xs = np.asarray([joint_trajectories[j][:, 0] for j in ALL_JOINTS if j in joint_trajectories], dtype=np.float64)
+    if xs.size == 0:
+        return 0.0
+    valid = np.any(~np.isnan(xs), axis=0)
+    return float(np.mean(valid)) if n_frames > 0 else float("nan")
+
+
 def compute_player_features(
     joint_trajectories: Dict[str, np.ndarray],
 ) -> Dict[str, float]:
@@ -251,8 +269,21 @@ def extract_event_features(
     row: Dict[str, Any],
     team_map: Dict[int, int],
     offsets: Optional[np.ndarray],
+    distance_lookup: Optional[Dict[int, np.ndarray]] = None,
 ) -> List[Dict[str, Any]]:
-    """Extract feature rows for every detected player in one event window."""
+    """Extract kinematics only for the actor tagged in the event window.
+
+    Restricts extraction strictly to target_player_id = int(row["player_id"]),
+    eliminating background walking/jogging noise from passive bystanders.
+    """
+    target_player_id = row.get("player_id")
+    if target_player_id is None:
+        return []
+    try:
+        pid = int(target_player_id)
+    except (ValueError, TypeError):
+        return []
+
     start_frame = int(row["frame_start"])
     end_frame = int(row["frame_end"])
     num_frames = end_frame - start_frame + 1
@@ -261,72 +292,90 @@ def extract_event_features(
         jsonl_path,
         start_frame=start_frame,
         num_frames=num_frames,
-        all_players=True,
+        player_id=pid,
+        all_players=False,
         max_error_cm=MAX_ERROR_CM,
         offsets=offsets,
     )
 
-    all_players_frames: List[List[Dict[str, Any]]] = data.get("all_players_frames", [])
-    if not all_players_frames:
+    jt = data.get("joint_trajectories")
+    if not jt:
         return []
 
-    trajectories = _build_player_trajectories(all_players_frames)
-    traj_arrays = _trajectories_to_arrays(trajectories)
-    coverage = _coverage(trajectories)
+    cov = _coverage_single(jt)
+    if np.isnan(cov) or cov <= 0.0:
+        return []
 
-    rows: List[Dict[str, Any]] = []
+    feats = compute_player_features(jt)
+
     event_subtype = str(row.get("event_subtype", "") or "")
     duration_s = float(row.get("duration", 0.0) or 0.0)
     minute_start = float(row.get("minute_start", 0.0) or 0.0)
     period = int(row.get("period", 0) or 0)
 
-    for pid, jt in traj_arrays.items():
-        feats = compute_player_features(jt)
-        rows.append({
-            "match_id": match_id,
-            "player_id": int(pid),
-            "team_id": team_map.get(int(pid)),
-            "event_index": event_index,
-            "period": period,
-            "minute_start": minute_start,
-            "duration_s": duration_s,
-            "event_subtype": event_subtype,
-            "start_frame": start_frame,
-            "num_frames": num_frames,
-            "coverage": coverage.get(int(pid), float("nan")),
-            **feats,
-        })
+    # Cumulative distance at event start frame (NaN if unavailable).
+    cum_total_distance_m = get_cum_distance(distance_lookup, pid, start_frame) \
+        if distance_lookup is not None else float("nan")
 
-    return rows
+    return [{
+        "match_id": match_id,
+        "player_id": pid,
+        "team_id": team_map.get(pid),
+        "event_index": event_index,
+        "period": period,
+        "minute_start": minute_start,
+        "cum_total_distance_m": cum_total_distance_m,
+        "duration_s": duration_s,
+        "event_subtype": event_subtype,
+        "start_frame": start_frame,
+        "num_frames": num_frames,
+        "coverage": cov,
+        **feats,
+    }]
 
 
 def build_features_for_match(
     match_id: str,
-    opendata_dir: str,
+    root_dir: str,
     raw_dir: str,
     force_rebuild_index: bool = False,
+    event_type_id: Optional[int] = 1,
 ) -> pl.DataFrame:
-    """Stream-extract features for all off_ball_run events in one match."""
+    """Stream-extract features for events in one match.
+
+    Args:
+        event_type_id: If set, only events with this type are used (defaults to 1 for
+            off_ball_run). If None, all event types are included.
+    """
     if match_id not in MATCH_IDS:
         raise ValueError(f"Match {match_id} is not in the allowed set {MATCH_IDS}")
 
     jsonl_path = os.path.join(raw_dir, f"{match_id}.jsonl")
     events_path = os.path.join(
-        opendata_dir, "opendata", "data", "matches", match_id, f"{match_id}_dynamic_events.csv"
+        root_dir, "opendata", "data", "matches", match_id, f"{match_id}_dynamic_events.csv"
     )
 
-    team_map = load_player_team_map(opendata_dir, match_id)
+    team_map = load_player_team_map(root_dir, match_id)
 
     offsets = get_line_offsets(jsonl_path, force_rebuild=force_rebuild_index)
 
-    # Read events lazily with Polars, filter to off_ball_run (event_type_id == 1).
+    # Precompute cumulative distance lookup for fast O(1) query per event.
+    distance_lookup = get_or_build_cumulative_distance_table(
+        match_id=match_id,
+        root_dir=root_dir,
+    )
+
+    # Read events lazily with Polars; optionally filter by event_type_id.
     events = pl.read_csv(events_path)
-    off_ball = events.filter(pl.col("event_type_id") == 1).sort("frame_start")
+    if event_type_id is not None:
+        events = events.filter(pl.col("event_type_id") == event_type_id)
+    off_ball = events.sort("frame_start")
 
     all_rows: List[Dict[str, Any]] = []
     for event_index, row in enumerate(off_ball.iter_rows(named=True)):
         rows = extract_event_features(
-            jsonl_path, match_id, event_index, row, team_map, offsets
+            jsonl_path, match_id, event_index, row, team_map, offsets,
+            distance_lookup=distance_lookup,
         )
         all_rows.extend(rows)
 
@@ -355,15 +404,12 @@ def main() -> None:
     os.makedirs(FEATURES_CACHE, exist_ok=True)
 
     for match_id in MATCH_IDS:
-        out_path = os.path.join(FEATURES_CACHE, f"{match_id}_fatigue_features.parquet")
-        if os.path.exists(out_path):
-            print(f"[*] Feature parquet already exists for {match_id}: {out_path} (skipping extraction)")
-            continue
         print(f"[*] Building fatigue features for match {match_id} ...")
         df = build_features_for_match(
             match_id,
-            opendata_dir=_ROOT,
+            root_dir=_ROOT,
             raw_dir=os.path.join(_ROOT, "raw"),
+            event_type_id=1,
         )
         if df.is_empty():
             print(f"[!] No feature rows produced for match {match_id}")

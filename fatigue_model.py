@@ -2,18 +2,21 @@
 SkillCorner Analytics Cup 2 — Hierarchical Bayesian Fatigue Model (PyMC)
 ========================================================================
 
-Phase 2 of the fatigue-prediction pipeline: hierarchical Bayesian model
-with partial pooling event → player → match and a latent per-player
-fatigue trajectory.
+Hierarchical Bayesian model for the fatigue-prediction pipeline:
+hierarchical Bayesian model with partial pooling event → player → match
+and a latent per-player fatigue trajectory.
 
-Feature engineering (Phase 1) lives in ``feature_eng.py``; this module
+Feature engineering lives in ``feature_eng.py``; this module
 consumes the Parquet feature tables it produces.
 
-Outputs are written to ``models/`` as NetCDF (ArviZ InferenceData).
+Model metadata is written to ``model_data/`` as NetCDF (ArviZ InferenceData).
+
+Holdout plots are written to the current working directory.
 """
 
 from __future__ import annotations
 
+import argparse
 import os
 import platform
 import sys
@@ -61,9 +64,9 @@ def _to_model_inputs(
     # Drop rows with any missing values (Polars drop_nulls does not catch NaN floats;
     # PyMC cannot model NaN observations cleanly under partial pooling).
     keep_cols = feature_cols + ["event_subtype", "match_id", "player_id", "duration_s"]
-    has_minute = "minute_start" in pdf.columns
-    if has_minute:
-        keep_cols.append("minute_start")
+    has_distance = "cum_total_distance_m" in pdf.columns
+    if has_distance:
+        keep_cols.append("cum_total_distance_m")
     pdf = pdf.dropna(subset=keep_cols).reset_index(drop=True)
 
     # Encode categorical covariates.
@@ -94,9 +97,9 @@ def _to_model_inputs(
     y_std[y_std == 0] = 1.0
     y = (y_raw - y_mean) / y_std
 
-    # Match progress normalized to [0, 1] (0 = kickoff, 1 = 90th min)
-    if has_minute:
-        progress = pdf["minute_start"].to_numpy(dtype=np.float64) / 90.0
+    # Match progress normalized to [0, 1] via cumulative distance / 10 km.
+    if has_distance:
+        progress = pdf["cum_total_distance_m"].to_numpy(dtype=np.float64) / 10000.0
     else:
         progress = np.arange(len(pdf), dtype=np.float64) / max(len(pdf), 1)
 
@@ -128,7 +131,7 @@ def _to_model_inputs(
 
 
 # ---------------------------------------------------------------------------
-# Phase 2 — Hierarchical Bayesian model (PyMC)
+# Hierarchical Bayesian model (PyMC)
 # ---------------------------------------------------------------------------
 
 def build_fatigue_model(
@@ -201,7 +204,7 @@ def build_fatigue_model(
             "beta_p", mu=nu_match[player_match_idx], sigma=tau_match[player_match_idx], dims="player"
         )
 
-        # Match progress (normalized: minute / 90.0) as the time covariate.
+        # Match progress (normalized: cumulative distance / 10 km) as the time covariate.
         match_progress = model_inputs["match_progress"]
         progress = pm.Data("match_progress", match_progress, dims="event")
         f_latent = alpha_p[player_idx] + beta_p[player_idx] * progress
@@ -314,7 +317,7 @@ def run_inference(
         nutpie_available = False
 
     use_nutpie = _c_linker_usable() and nutpie_available
-    print(f"~~~~~~~~~~Using nutpie: {use_nutpie}")
+    print(f"Using nutpie: {use_nutpie}")
     if not use_nutpie:
         # nutpie requires C compilation; hide it so PyMC uses its legacy NUTS sampler.
         sys.modules["nutpie"] = None
@@ -397,8 +400,10 @@ def run_fatigue_model(
     out_dir: Optional[str] = None,
     holdout_seed: Optional[int] = None,
     plot_path: Optional[str] = None,
+    holdout_minute_start: Optional[float] = None,
+    holdout_minute_end: Optional[float] = None,
 ) -> str:
-    """Phase 2 — load features, hold out one random sample, build the hierarchical
+    """Load features, hold out one random sample, build the hierarchical
     Bayesian model, run NUTS, persist the InferenceData trace to NetCDF, and generate
     a fatigue-shift plot for the held-out event.
 
@@ -406,13 +411,19 @@ def run_fatigue_model(
         holdout_seed: Random seed for reproducible holdout selection (None = random).
         plot_path: Output path for the fatigue-shift PNG.  Defaults to
             ``fatigue_shift_holdout.png`` in the current working directory.
+        holdout_minute_start: Earliest match minute (inclusive) the holdout event
+            may occur at. If only this is set, minute must be >= start.
+        holdout_minute_end: Latest match minute (inclusive) the holdout event
+            may occur at. If only this is set, minute must be <= end.
+            If both are unset, the holdout row is chosen uniformly at random as
+            before.
     """
     try:
         import arviz as az
     except ImportError as exc:
         raise ImportError("arviz is required to save the trace.") from exc
 
-    out_dir = out_dir or os.path.join(_ROOT, "models")
+    out_dir = out_dir or os.path.join(_ROOT, "model_data")
     os.makedirs(out_dir, exist_ok=True)
 
     # ------------------------------------------------------------------ #
@@ -438,18 +449,50 @@ def run_fatigue_model(
     if after < before:
         print(f"[!] Dropped {before - after} rows with missing feature values ({after} remain).")
 
+    # Add a stable row id so we can exclude the holdout row from training
+    # irrespective of which (possibly filtered) frame it was drawn from.
+    df = df.with_row_index("__i__")
+
     # ------------------------------------------------------------------ #
     # 2. Hold out ONE random event row                                    #
     # ------------------------------------------------------------------ #
     rng = np.random.default_rng(holdout_seed)
-    holdout_idx = int(rng.integers(0, len(df)))
-    holdout_row: pl.DataFrame = df[holdout_idx]            # 1-row DataFrame
-    train_df: pl.DataFrame = df.with_row_index("__i__").filter(
-        pl.col("__i__") != holdout_idx
+
+    # Optional minute-range filter for the holdout row.
+    candidate_df: pl.DataFrame = df
+    if holdout_minute_start is not None or holdout_minute_end is not None:
+        if "minute_start" not in df.columns:
+            raise ValueError(
+                "--holdout_minute_start/--holdout_minute_end require a "
+                "minute_start column in the feature table."
+            )
+        lo = (
+            float(holdout_minute_start)
+            if holdout_minute_start is not None
+            else float("-inf")
+        )
+        hi = (
+            float(holdout_minute_end)
+            if holdout_minute_end is not None
+            else float("inf")
+        )
+        candidate_df = df.filter(
+            (pl.col("minute_start") >= lo) & (pl.col("minute_start") <= hi)
+        )
+        if candidate_df.is_empty():
+            raise ValueError(
+                f"No feature rows with minute_start in [{lo}, {hi}]; "
+                "cannot select a holdout row."
+            )
+
+    holdout_pos = int(rng.integers(0, len(candidate_df)))
+    holdout_row: pl.DataFrame = candidate_df[holdout_pos]  # 1-row DataFrame
+    train_df: pl.DataFrame = df.filter(
+        pl.col("__i__") != holdout_row["__i__"][0]
     ).drop("__i__")
 
     print(
-        f"[*] Held out row {holdout_idx}: "
+        f"[*] Held out row {holdout_pos}: "
         f"player_id={holdout_row['player_id'][0]}  "
         f"match_id={holdout_row['match_id'][0]}  "
         f"event_subtype={holdout_row['event_subtype'][0]}  "
@@ -458,9 +501,15 @@ def run_fatigue_model(
     print(f"[*] Training on {len(train_df):,} rows (holdout excluded).")
 
     # ------------------------------------------------------------------ #
-    # 3. Build model on training data & run NUTS                         #
+    # 3. Build model inputs (standardization stats) on training data     #
     # ------------------------------------------------------------------ #
     model_inputs = _to_model_inputs(train_df, feature_cols)
+
+    trace_path = os.path.join(out_dir, f"fatigue_trace{'_joint' if joint else ''}.nc")
+
+    # ------------------------------------------------------------------ #
+    # 3b. Build model on training data & run NUTS                        #
+    # ------------------------------------------------------------------ #
     model, trace = run_inference(
         model_inputs,
         draws=draws,
@@ -471,14 +520,38 @@ def run_fatigue_model(
         anchor_feature=anchor_feature,
     )
 
-    trace_path = os.path.join(out_dir, f"fatigue_trace{'_joint' if joint else ''}.nc")
     trace.to_netcdf(trace_path)
     print(f"[✓] Wrote InferenceData trace -> {trace_path}")
 
+    # Model convergence plot saved to model_data/.
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+
+        # prune variables so the subplot count stays under
+        # rcParams['plot.max_subplots'] (default 40). plot_trace raises
+        # before returning a figure, so we must limit the input data.
+        print(trace.data_vars)
+        print("Coord names:", trace._coord_names)
+        for name, var in trace.data_vars.items():
+          print(f"{name:20s} dims={var.dims}  shape={var.shape}")
+        az.plot_trace(trace, var_names=["f_latent"], coords={"event": slice(0, 39)}) #, compact=True)
+        conv_path = os.path.join(out_dir, "fatigue_convergence.png")
+        plt.savefig(conv_path, dpi=150, bbox_inches="tight")
+        plt.close()
+        print(f"[✓] Convergence plot saved -> {conv_path}")
+    except Exception as exc:
+        print(f"[!] Could not save convergence plot: {exc}")
+
     # Summary of the fatigue slope (primary quantity of interest).
     try:
+        print("Summary of beta_p:")
         summary = az.summary(trace, var_names=["beta_p"], round_to=3)
         print(summary.to_string())
+        print("Summary of f_latent:")
+        lat_summ = az.summary(trace, var_names=["f_latent"], round_to=3)
+        print(lat_summ.describe())
     except Exception:
         pass
 
@@ -528,18 +601,50 @@ def _compute_holdout_fatigue_factor(
     phi     = _flat(trace["phi"])       # (S, n_features)
     lam     = _flat(trace["lam"])       # (S, n_features)
 
-    # Match progress for the held-out event.
-    if "minute_start" in holdout_row.columns and holdout_row["minute_start"][0] is not None:
-        t = float(holdout_row["minute_start"][0]) / 90.0
+    # Match progress for the held-out event via normalized cumulative distance.
+    if "cum_total_distance_m" in holdout_row.columns and holdout_row["cum_total_distance_m"][0] is not None:
+        t = float(holdout_row["cum_total_distance_m"][0]) / 10000.0
     else:
         t = 0.5  # fallback: mid-match
 
     # ---- Baseline fatigue: prior predictive at time t ----
-    # We draw from the global hyperprior: Normal(mu=0, sigma=1) for alpha and beta.
+    # We draw from the global hyperprior: Normal(mu=0, sigma=1) for alpha,
+    # Normal(mu=0, sigma=0.5) for beta.  If a previously fitted trace exists
+    # under model_data/, use its posterior means as empirical-hyperprior
+    # location/scale instead of the fixed defaults.
     S = alpha_p.shape[0]
     rng = np.random.default_rng(42)
-    baseline_alpha = rng.normal(0.0, 1.0, size=S)
-    baseline_beta  = rng.normal(0.0, 0.5, size=S)
+
+    baseline_mu, baseline_sigma = 0.0, 1.0
+    baseline_nu,  baseline_tau  = 0.0, 0.5
+
+    emperical_data = None
+    for suffix in ("", "_joint"):
+        candidate = os.path.join(_ROOT, "model_data", f"fatigue_trace{suffix}.nc")
+        if os.path.exists(candidate):
+            try:
+                import arviz as az
+                emperical_data = az.from_netcdf(candidate)
+                break
+            except Exception:
+                emperical_data = None
+
+    if emperical_data is not None:
+        try:
+            mu_match_post   = emperical_data.posterior["mu_match"].values
+            nu_match_post   = emperical_data.posterior["nu_match"].values
+            sigma_match_post = emperical_data.posterior["sigma_match"].values
+            tau_match_post   = emperical_data.posterior["tau_match"].values
+            baseline_mu   = float(mu_match_post.mean())
+            baseline_nu   = float(nu_match_post.mean())
+            baseline_sigma = float(sigma_match_post.mean())
+            baseline_tau  = float(tau_match_post.mean())
+        except Exception:
+            baseline_mu, baseline_sigma = 0.0, 1.0
+            baseline_nu,  baseline_tau  = 0.0, 0.5
+
+    baseline_alpha = rng.normal(baseline_mu,   baseline_sigma,   size=S)
+    baseline_beta  = rng.normal(baseline_nu,   baseline_tau,     size=S)
     baseline_f     = baseline_alpha + baseline_beta * t   # (S,)
 
     # ---- Event-adjusted fatigue ----
@@ -812,24 +917,69 @@ def plot_fatigue_shift(
 
 
 def main() -> None:
-    """Run the Phase 2 hierarchical Bayesian fatigue model (PyMC).
+    """Run the hierarchical Bayesian fatigue model (PyMC).
 
     Holds out one random event, trains on the remainder, runs NUTS inference,
     and produces a fatigue-shift plot for the held-out sample.
 
     Expects feature Parquet files to already exist in FEATURES_DIR
-    (produced by ``feature_eng.py``).
+    (produced by the ``feature_eng.py`` script).
     """
+    parser = argparse.ArgumentParser(
+        description="Run the hierarchical Bayesian fatigue model."
+    )
+    parser.add_argument(
+        "--holdout_seed",
+        type=int,
+        default=None,
+        help="Random seed for reproducible holdout selection (None = random each run).",
+    )
+    parser.add_argument(
+        "--holdout_minute_start",
+        type=float,
+        default=None,
+        help="Earliest match minute (inclusive) the holdout event may occur at. "
+        "If only this is set, minute must be >= start.",
+    )
+    parser.add_argument(
+        "--holdout_minute_end",
+        type=float,
+        default=None,
+        help="Latest match minute (inclusive) the holdout event may occur at. "
+        "If only this is set, minute must be <= end.",
+    )
+    parser.add_argument(
+        "--draws",
+        type=int,
+        default=100,
+        help="Number of posterior draws per chain.",
+    )
+    parser.add_argument(
+        "--tune",
+        type=int,
+        default=100,
+        help="Number of tuning steps per chain.",
+    )
+    parser.add_argument(
+        "--chains",
+        type=int,
+        default=4,
+        help="Number of chains.",
+    )
+    args = parser.parse_args()
+
     try:
         run_fatigue_model(
-            draws=100,
-            tune=100,
-            chains=4,
-            holdout_seed=None,   # fully random each run; set an int for reproducibility
+            draws=args.draws,
+            tune=args.tune,
+            chains=args.chains,
+            holdout_seed=args.holdout_seed,
+            holdout_minute_start=args.holdout_minute_start,
+            holdout_minute_end=args.holdout_minute_end,
             plot_path=os.path.join(os.getcwd(), "fatigue_shift_holdout.png"),
         )
     except ImportError as exc:
-        print(f"[!] Skipping Phase 2 (missing dependency): {exc}")
+        print(f"[!] Skipping model training (missing dependency): {exc}")
 
 
 if __name__ == "__main__":
