@@ -736,6 +736,18 @@ def plot_fatigue_shift(
     contrib      = phi_mean * y_obs_z          # (n_features,) signed contribution
     contrib_err  = phi_std  * np.abs(y_obs_z)  # uncertainty from φ posterior spread
 
+    print("\n=== Panel 2 & 3 debug values ===")
+    for i, col in enumerate(feature_cols):
+        z_pos   = y_obs_z[i] > 0
+        phi_pos = phi_mean[i] > 0
+        print(
+            f"{i:2d}: {col:25s}  z={y_obs_z[i]:+9.3f}  phi={phi_mean[i]:+9.3f}  "
+            f"contrib={contrib[i]:+9.3f}  "
+            f"panel2={'pos' if z_pos else 'neg'}  "
+            f"panel3={'salmon' if contrib[i] > 0 else 'blue'}  "
+            f"expected3={'salmon' if z_pos == phi_pos else 'blue'}"
+        )
+
     # ------------------------------------------------------------------ #
     # Figure layout: three panels                                         #
     # ------------------------------------------------------------------ #
@@ -826,7 +838,7 @@ def plot_fatigue_shift(
     # ==================================================================
     # Panel 2: Feature z-scores + φ loadings (secondary axis)
     # ==================================================================
-    bar_colors = [EVENT_COL if v > 0 else BASELINE_COL for v in y_obs_z]
+    bar_colors = [NEUTRAL_COL for v in y_obs_z]
     ax_feat.bar(x_pos, y_obs_z, color=bar_colors, alpha=0.7, zorder=3, width=0.6)
     ax_feat.axhline(0, color="#30363d", lw=0.8)
 
@@ -843,6 +855,21 @@ def plot_fatigue_shift(
         capsize=3, zorder=5, label="φ (loading ± 1σ)",
     )
     ax2.axhline(0, color=LOADING_COL, lw=0.6, ls=":", alpha=0.5)
+
+    # Align zero lines between left (z) and right (phi) axes by making both
+    # axes symmetric around zero, padded to contain all bars, dots, and
+    # error bars.  This keeps zero at the same vertical position on both
+    # axes and guarantees nothing is clipped.
+    z_max = float(np.max(np.abs(y_obs_z))) if len(y_obs_z) else 1.0
+    phi_max = float(
+        np.max(np.abs(phi_mean) + phi_std)
+    ) if len(phi_mean) else 1.0
+    pad = 0.10
+    z_hi = z_max * (1.0 + pad)
+    phi_hi = phi_max * (1.0 + pad)
+    ax_feat.set_ylim(-z_hi, z_hi)
+    ax2.set_ylim(-phi_hi, phi_hi)
+
     ax2.set_ylabel("Factor Loading φ (posterior mean ± 1σ)", fontsize=9)
 
     ax_feat.set_xticks(x_pos)
