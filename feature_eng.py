@@ -63,8 +63,11 @@ from skillcorner_pose_viz.metrics import (  # noqa: E402
 )
 
 from tracking_workload import (  # noqa: E402
+    SPEED_ZONE_NAMES,
     get_cum_distance,
+    get_cum_speed_zone_minutes,
     get_or_build_cumulative_distance_table,
+    get_or_build_speed_zone_table,
 )
 
 # ---------------------------------------------------------------------------
@@ -270,11 +273,16 @@ def extract_event_features(
     team_map: Dict[int, int],
     offsets: Optional[np.ndarray],
     distance_lookup: Optional[Dict[int, np.ndarray]] = None,
+    zone_lookup: Optional[Dict[int, np.ndarray]] = None,
 ) -> List[Dict[str, Any]]:
     """Extract kinematics only for the actor tagged in the event window.
 
     Restricts extraction strictly to target_player_id = int(row["player_id"]),
     eliminating background walking/jogging noise from passive bystanders.
+
+    ``distance_lookup`` / ``zone_lookup`` are the O(1) per-player workload
+    tables from tracking_workload.py (cumulative distance and per-speed-zone
+    minutes); pass through the value at the event's start frame or NaN.
     """
     target_player_id = row.get("player_id")
     if target_player_id is None:
@@ -317,6 +325,14 @@ def extract_event_features(
     cum_total_distance_m = get_cum_distance(distance_lookup, pid, start_frame) \
         if distance_lookup is not None else float("nan")
 
+    # Cumulative speed-zone minutes at the event start frame
+    # (NaN when the table is unavailable).
+    zone_metrics = (
+        get_cum_speed_zone_minutes(zone_lookup, pid, start_frame)
+        if zone_lookup is not None
+        else {name: float("nan") for name in SPEED_ZONE_NAMES}
+    )
+
     return [{
         "match_id": match_id,
         "player_id": pid,
@@ -325,6 +341,10 @@ def extract_event_features(
         "period": period,
         "minute_start": minute_start,
         "cum_total_distance_m": cum_total_distance_m,
+        "cum_min_jog": zone_metrics["jog"],
+        "cum_min_run": zone_metrics["run"],
+        "cum_min_hsr": zone_metrics["hsr"],
+        "cum_min_sprint": zone_metrics["sprint"],
         "duration_s": duration_s,
         "event_subtype": event_subtype,
         "start_frame": start_frame,
@@ -359,8 +379,13 @@ def build_features_for_match(
 
     offsets = get_line_offsets(jsonl_path, force_rebuild=force_rebuild_index)
 
-    # Precompute cumulative distance lookup for fast O(1) query per event.
+    # Precompute cumulative distance and speed-zone minutes lookups for fast
+    # O(1) query per event.
     distance_lookup = get_or_build_cumulative_distance_table(
+        match_id=match_id,
+        root_dir=root_dir,
+    )
+    zone_lookup = get_or_build_speed_zone_table(
         match_id=match_id,
         root_dir=root_dir,
     )
@@ -376,6 +401,7 @@ def build_features_for_match(
         rows = extract_event_features(
             jsonl_path, match_id, event_index, row, team_map, offsets,
             distance_lookup=distance_lookup,
+            zone_lookup=zone_lookup,
         )
         all_rows.extend(rows)
 

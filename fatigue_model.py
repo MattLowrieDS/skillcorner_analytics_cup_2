@@ -6,6 +6,19 @@ Hierarchical Bayesian model for the fatigue-prediction pipeline:
 hierarchical Bayesian model with partial pooling event → player → match
 and a latent per-player fatigue trajectory.
 
+Modelled responses (``y``) are the 12 per-event pose biomechanical metrics
+(25 fps body-pose data). Cumulative distance (``cum_total_distance_m``)
+is the time/effort axis of the latent fatigue trajectory, not a modelled
+response.
+
+The speed-zone minute columns (jog <= 14 / run 15-19 / HSR 20-24 /
+sprint >= 25 km/h, end-exclusive, 10 fps tracking data) remain in the
+feature table (``feature_eng.py`` / ``tracking_workload.py``) but are
+*not* modelled here: on the current 2-match data every design that puts
+them in ``y`` fails to converge (see
+``plan_docs/PROGRESS_VS_ACCUMULATION_METRICS.md`` Sec. 3-4). Their one
+remaining sound role is as known covariates (recipe: Sec. 9 of that doc).
+
 Feature engineering lives in ``feature_eng.py``; this module
 consumes the Parquet feature tables it produces.
 
@@ -138,6 +151,7 @@ def build_fatigue_model(
     model_inputs: Dict[str, Any],
     joint: bool = False,
     anchor_feature: Optional[str] = "midhip_speed_mean",
+    anchor_value: float = -1.0,
 ):
     """Build the hierarchical Bayesian fatigue model.
 
@@ -150,10 +164,17 @@ def build_fatigue_model(
 
         y[k] ~ Normal(lambda_k + phi_k * f + gamma_k * covariates, sigma_k)
 
+    ``y`` is the standardised response set (the 12 pose biomechanical
+    metrics, see DEFAULT_FEATURE_COLS).
+    The fatigue time axis ``t`` is ``cum_total_distance_m`` / 10 km
+    (tracking-derived) and is a coordinate of the latent trajectory, not
+    a response.
+
     The factor loading phi for `anchor_feature` (default: midhip_speed_mean) is
-    anchored to -1.0. Because physical fatigue reduces running speed, this fixes
-    both sign reflection across MCMC chains and factor scale indeterminacy,
-    ensuring that a positive beta_p unambiguously represents accumulated fatigue.
+    anchored to `anchor_value` (default: -1.0). Because physical fatigue reduces
+    running speed, the default fixes both sign reflection across MCMC chains and
+    factor scale indeterminacy, ensuring that a positive beta_p unambiguously
+    represents accumulated fatigue.
 
     Returns the PyMC model (requires ``pymc`` to be installed).
     """
@@ -226,10 +247,13 @@ def build_fatigue_model(
 
         if anchor_feature and anchor_feature in feature_cols:
             anchor_idx = feature_cols.index(anchor_feature)
-            # Anchor loading to -1.0: fixes sign reflection across chains and identifies scale.
-            # Fatigue reduces running speed, so -1.0 guarantees that positive beta_p unambiguously
-            # represents accumulated fatigue (measured in standard deviations of speed reduction).
-            phi_anchor = pt.as_tensor_variable(np.array([-1.0]))
+            # Anchor loading: fixes sign reflection across chains and identifies scale.
+            # Default -1.0 on midhip_speed_mean (fatigue reduces running speed) guarantees
+            # that positive beta_p unambiguously represents accumulated fatigue (measured in
+            # standard deviations of speed reduction).  For a tracking-only response set the
+            # convention flips (e.g. cum_min_sprint = +1: positive f = above-peers sprint
+            # accumulation); pass anchor_value explicitly in that case.
+            phi_anchor = pt.as_tensor_variable(np.array([anchor_value]))
             phi_free = pm.Normal("phi_free", mu=0.0, sigma=1.0, shape=n_features - 1)
             if anchor_idx == 0:
                 phi_tensor = pt.concatenate([phi_anchor, phi_free])
@@ -269,6 +293,7 @@ def run_inference(
     target_accept: float = 0.9,
     joint: bool = False,
     anchor_feature: Optional[str] = "midhip_speed_mean",
+    anchor_value: float = -1.0,
 ):
     """Sample the fatigue model with NUTS and return the model + an InferenceData.
 
@@ -326,7 +351,9 @@ def run_inference(
 
     import pymc as pm
 
-    model = build_fatigue_model(model_inputs, joint=joint, anchor_feature=anchor_feature)
+    model = build_fatigue_model(
+        model_inputs, joint=joint, anchor_feature=anchor_feature, anchor_value=anchor_value
+    )
 
     model_coords, model_dims = coords_and_dims_for_inferencedata(model)
 
@@ -373,6 +400,21 @@ def run_inference(
 # CLI entry point
 # ---------------------------------------------------------------------------
 
+# The 12 per-event pose biomechanical metrics (25 fps body-pose data) --
+# the only response set that converges on the current 2-match data.
+# Cumulative distance (cum_total_distance_m, tracking-derived) serves as
+# the fatigue time axis (progress), not a response.
+#
+# The speed-zone minute columns (jog <= 14 / run 15-19 / HSR 20-24 /
+# sprint >= 25 km/h, end-exclusive) remain in the feature table
+# (feature_eng.py / tracking_workload.py) but are NOT responses here:
+# with 517 events / 41 players / 2 matches every design that adds them to
+# y fails convergence (R-hat ~ 1.5-1.8 even at 500/500), including the
+# 12+4 "all zones", 12+3 (no jog), 12+sprint-alone, and the tracking-only
+# 4-zone variants (distance axis and match-minutes axis alike).  See
+# plan_docs/PROGRESS_VS_ACCUMULATION_METRICS.md for the evidence and the
+# recipe to admit them as known covariates (the one remaining sound role)
+# if ever desired.
 DEFAULT_FEATURE_COLS: List[str] = [
     "stride_mean",
     "stride_median",
@@ -397,6 +439,7 @@ def run_fatigue_model(
     target_accept: float = 0.9,
     joint: bool = False,
     anchor_feature: Optional[str] = "midhip_speed_mean",
+    anchor_value: float = -1.0,
     out_dir: Optional[str] = None,
     holdout_seed: Optional[int] = None,
     plot_path: Optional[str] = None,
@@ -406,6 +449,10 @@ def run_fatigue_model(
     """Load features, hold out one random sample, build the hierarchical
     Bayesian model, run NUTS, persist the InferenceData trace to NetCDF, and generate
     a fatigue-shift plot for the held-out event.
+
+    Modelled responses are ``feature_cols`` (default: the 12 pose
+    biomechanical metrics, ``DEFAULT_FEATURE_COLS``); the fatigue time
+    axis is cumulative distance (``cum_total_distance_m``).
 
     Args:
         holdout_seed: Random seed for reproducible holdout selection (None = random).
@@ -518,6 +565,7 @@ def run_fatigue_model(
         target_accept=target_accept,
         joint=joint,
         anchor_feature=anchor_feature,
+        anchor_value=anchor_value,
     )
 
     trace.to_netcdf(trace_path)
@@ -629,12 +677,20 @@ def _compute_holdout_fatigue_factor(
             except Exception:
                 emperical_data = None
 
+    def _trace_var(data, name):
+        """Fetch a posterior variable from either arviz >= 1.0's flat DataTree
+        layout or the legacy grouped InferenceData layout."""
+        try:
+            return data[name]
+        except Exception:
+            return data["posterior"][name]
+
     if emperical_data is not None:
         try:
-            mu_match_post   = emperical_data.posterior["mu_match"].values
-            nu_match_post   = emperical_data.posterior["nu_match"].values
-            sigma_match_post = emperical_data.posterior["sigma_match"].values
-            tau_match_post   = emperical_data.posterior["tau_match"].values
+            mu_match_post    = _trace_var(emperical_data, "mu_match").values
+            nu_match_post    = _trace_var(emperical_data, "nu_match").values
+            sigma_match_post = _trace_var(emperical_data, "sigma_match").values
+            tau_match_post   = _trace_var(emperical_data, "tau_match").values
             baseline_mu   = float(mu_match_post.mean())
             baseline_nu   = float(nu_match_post.mean())
             baseline_sigma = float(sigma_match_post.mean())
@@ -674,6 +730,13 @@ def _compute_holdout_fatigue_factor(
     event_f = baseline_f + event_delta   # (S,)
 
     return baseline_f, event_f
+
+
+def _feature_display_label(col: str, sep: str = "\n") -> str:
+    """Short human-facing label for a feature column in the fatigue-shift plot."""
+    if col.startswith("cum_min_"):
+        return f"{col[len('cum_min_'):]} min"
+    return col.replace("_mean", "").replace("_", sep)
 
 
 def plot_fatigue_shift(
@@ -784,7 +847,7 @@ def plot_fatigue_shift(
 
     n_feat      = len(feature_cols)
     x_pos       = np.arange(n_feat)
-    short_labels = [c.replace("_mean", "").replace("_", "\n") for c in feature_cols]
+    short_labels = [_feature_display_label(c, "\n") for c in feature_cols]
 
     # ==================================================================
     # Panel 1: KDE — baseline vs event-adjusted fatigue
@@ -899,7 +962,7 @@ def plot_fatigue_shift(
     # Sort labels bottom-to-top to match horizontal bar chart orientation.
     ax_cont.set_yticks(x_pos)
     ax_cont.set_yticklabels(
-        [c.replace("_mean", "").replace("_", " ") for c in feature_cols],
+        [_feature_display_label(c, " ") for c in feature_cols],
         fontsize=8,
     )
     ax_cont.tick_params(axis="y", colors=TEXT_COL)
