@@ -1,19 +1,3 @@
----
-license: mit
-pretty_name: SkillCorner Open Data — Body Pose
-language:
-  - en
-tags:
-  - football
-  - soccer
-  - sports-analytics
-  - tracking-data
-  - body-pose
-  - biomechanics
-size_categories:
-  - 1M<n<10M
----
-
 # SkillCorner Open Data — Body Pose
 
 3D body-pose data derived from broadcast video, released alongside the
@@ -177,7 +161,10 @@ by frame, or convert the parts you need into a columnar format first.
 This repo also derives cumulative per-player workload metrics from the
 [10 fps tracking data](https://github.com/SkillCorner/opendata) in the
 opendata repo, and attaches them to each event row in the feature tables
-(`.cache/features/`) at the event's **start frame**:
+(`.cache/features/`). Cumulative metrics are attached at the event's
+**start frame**; peak acceleration/deceleration, peak smoothed speed,
+turning-radius extrema and course-turn speed are computed over the **whole
+event window** (`frame_start` → `frame_end`):
 
 | Feature | Definition |
 |---|---|
@@ -186,6 +173,13 @@ opendata repo, and attaches them to each event row in the feature tables
 | `cum_min_run` | cumulative minutes spent at **15–19 km/h** |
 | `cum_min_hsr` | cumulative minutes spent at **20–24 km/h** (high-speed running) |
 | `cum_min_sprint` | cumulative minutes spent at **≥ 25 km/h** |
+| `peak_accel_mps2` | peak tangential acceleration over the event window (m/s²); `nanmax` of the per-frame series |
+| `peak_decel_mps2` | peak tangential deceleration over the event window (m/s²), as a positive magnitude (≥ 0); `max(0, -nanmin(...))` |
+| `peak_speed_mps` | peak smoothed speed over the event window (m/s); `nanmax` of the per-frame series |
+| `min_turn_radius_xy_m` | tightest turning radius over the event window (m); `nanmin` of the per-frame planar radius |
+| `max_turn_radius_xy_m` | widest turning radius over the event window (m); `nanmax` of the per-frame planar radius |
+| `course_turn_speed_mean_deg_s` | mean absolute angular speed of the course heading over the event window (degrees/s) |
+| `course_turn_speed_max_deg_s` | max absolute angular speed of the course heading over the event window (degrees/s) |
 
 The four speed zones are SkillCorner's standard categories and are
 end-exclusive (exactly 25 km/h counts as sprinting). Each step of the
@@ -195,28 +189,113 @@ the distance metric: no accumulation across period boundaries, steps spanning
 more than 20 frames are skipped, and teleport-like steps (mean speed > 12 m/s)
 are rejected.
 
-The per-player frame-indexed series are cached as Parquet
-(`.cache/workload/{match_id}_speed_zone_minutes.parquet` and
-`{match_id}_cumulative_distance.parquet`) and exposed for O(1) lookup:
+**Acceleration derivation.** Per valid step a gap-average speed is recorded
+(anti-teleport-rejected steps count as missing). The per-player speed series
+is smoothed with a centered 5-frame (0.5 s) NaN-aware moving average whose
+windows are clipped at run boundaries, so smoothing never bridges invalid
+steps, period transitions, detection gaps or substitute baselines. Tangential
+acceleration is the first difference of the smoothed speed divided by the
+elapsed time (0.1 s per frame for consecutive frames). Individual frames with
+|a| > 9 m/s² are treated as outliers and set to missing. Acceleration is
+deliberately **not** forward-filled into the frame-indexed lookup — frames
+without a valid value remain NaN. Peak deceleration is reported as a
+positive magnitude clipped at zero, so `peak_decel_mps2 >= 0` always. Both
+peaks are NaN when the event window contains no valid acceleration frames.
+
+**Smoothed speed derivation.** The same smoothed speed series that feeds
+acceleration (step speeds smoothed with a centered 5-frame NaN-aware moving
+average, windows clipped at run boundaries) is cached per frame as `speed_mps`.
+`peak_speed_mps` is the window `nanmax` of that series, in m/s. Like
+acceleration it is never forward-filled — frames without a valid step remain
+NaN — and it is NaN for an event window with no valid speed frames. Because
+the cached series is smoothed, the peak reads slightly under the raw
+instantaneous maximum; that is deliberate (robust to single-frame
+interpolation artifacts in the extrapolated feed). Note the raw step speeds in
+the speed gate (`cum_min_sprint` etc.) are unsmoothed, so zone minutes and
+`peak_speed_mps` are not directly comparable at the margin.
+
+**Turning-radius derivation.** Per valid step, the x and y positions are
+recorded (rejected teleports are missing). Both axes are smoothed with the
+same centered 5-frame NaN-aware moving average, never bridging invalid
+frames/period boundaries. Per interior frame, speed `v` and heading `θ` are
+derived from the smoothed positions; angular velocity `ω` from the unwrapped
+heading differences; and `R = v / |ω|`. R is only computed when `v >= 4.17 m/s`
+(15 km/h — the SkillCorner jogging boundary); slower frames carry no reliable
+heading information and are NaN. Straight running is also NaN: frames with
+`|ω|` below a small numerical floor, or `R > 100 m` (`MAX_TURN_RADIUS_XY_M`),
+are treated as non-turns. Radii found at the very edges of a run (where the
+smoothing window is clipped rather than full) are discarded to avoid clipped-window artifacts. `min_turn_radius_xy_m` is the tightest genuine turn in the
+window; `max_turn_radius_xy_m` is the widest. If an event window contains no
+valid turning frames (e.g. a walking/jogging action, or straight-line sprint),
+both are NaN. The per-frame series is never forward-filled.
+
+**Course turn speed derivation.** Both turning metrics share one smoothing
+pass: per valid step, x and y positions are recorded, smoothed with the
+centered 5-frame NaN-aware moving average, and per interior frame `v` and
+heading `θ` come from the smoothed positions, `ω` from the unwrapped heading
+differences (frames at the very edges of a run, where the smoothing window is
+clipped, are discarded). The turning radius above gates on `v >= 4.17 m/s`;
+**course turn speed does not gate on speed** — it is the absolute value of
+`ω` in degrees/s, computed at all speeds, on the grounds that a stationary
+player receiving a pass and turning into a run is a genuine turning effort.
+Frames are NaN only where the heading is unreliable (`v < 0.3 m/s`), where
+`|ω| > 900°/s` (interpolation-kink artifact), or in runs too short to
+difference twice. Straight running legitimately reads 0.0, not NaN. Like the
+acceleration and radius series it is never forward-filled.
+
+Note that because the *extrapolated* tracking feed fills undetected frames
+with interpolated positions, accelerations and turning metrics are smooth
+estimates rather than direct measurements; tight turns in particular will
+tend to come out wider than reality.
+
+The per-player frame-indexed series are cached in a single consolidated
+Parquet (`.cache/workload/{match_id}_workload.parquet`, one row per
+player-frame) and exposed for O(1) lookup:
 
 ```python
 from tracking_workload import (
     get_cum_distance,
     get_cum_speed_zone_minutes,
-    get_or_build_cumulative_distance_table,
-    get_or_build_speed_zone_table,
+    get_peak_accel_decel,
+    get_peak_speed_mps,
+    get_turn_radius_xy_m,
+    get_turn_speed_deg_s,
+    get_or_build_workload_tables,
 )
 
 root_dir = "."
-dist = get_or_build_cumulative_distance_table("1996435", root_dir)
-zones = get_or_build_speed_zone_table("1996435", root_dir)
+tables = get_or_build_workload_tables("1996435", root_dir)
+dist, zones, accel, speed = tables["distance"], tables["zones"], tables["accel"], tables["speed"]
+turn = tables["turn_radius_xy"]
+turn_speed = tables["turn_speed_deg_s"]
 
 get_cum_distance(dist, player_id, frame)
 # -> cumulative metres at that 10 fps tracking frame
 
 get_cum_speed_zone_minutes(zones, player_id, frame)
 # -> {"jog": ..., "run": ..., "hsr": ..., "sprint": ...} minutes at that frame
+
+get_peak_accel_decel(accel, player_id, start_frame, end_frame)
+# -> (peak_accel_mps2, peak_decel_mps2) over the window, decel as positive magnitude
+
+get_peak_speed_mps(speed, player_id, start_frame, end_frame)
+# -> peak_speed_mps over the window (m/s); NaN when no valid frames
+
+get_turn_radius_xy_m(turn, player_id, start_frame, end_frame)
+# -> (min_turn_radius_xy_m, max_turn_radius_xy_m) over the window; NaN pair when no valid turn
+
+get_turn_speed_deg_s(turn_speed, player_id, start_frame, end_frame)
+# -> (course_turn_speed_mean_deg_s, course_turn_speed_max_deg_s) over the window
 ```
+
+The dense acceleration, smoothed-speed, turning-radius and course-turn-speed
+arrays are indexed by frame and NaN where undefined (e.g. pre-kickoff,
+halftime, or artifact/off-support frames), so windowed lookups use NaN-aware
+reductions. Distance and
+zone-minute arrays are forward-filled and start at 0.0 before a player's
+first detection (substitute baseline). A cached workload file missing
+required columns (e.g. an older format) is recomputed and overwritten
+automatically.
 
 ## Related data
 

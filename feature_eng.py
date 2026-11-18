@@ -66,8 +66,11 @@ from tracking_workload import (  # noqa: E402
     SPEED_ZONE_NAMES,
     get_cum_distance,
     get_cum_speed_zone_minutes,
-    get_or_build_cumulative_distance_table,
-    get_or_build_speed_zone_table,
+    get_or_build_workload_tables,
+    get_peak_accel_decel,
+    get_peak_speed_mps,
+    get_turn_radius_xy_m,
+    get_turn_speed_deg_s,
 )
 
 # ---------------------------------------------------------------------------
@@ -274,15 +277,24 @@ def extract_event_features(
     offsets: Optional[np.ndarray],
     distance_lookup: Optional[Dict[int, np.ndarray]] = None,
     zone_lookup: Optional[Dict[int, np.ndarray]] = None,
+    accel_lookup: Optional[Dict[int, np.ndarray]] = None,
+    speed_lookup: Optional[Dict[int, np.ndarray]] = None,
+    turn_radius_xy_lookup: Optional[Dict[int, np.ndarray]] = None,
+    turn_speed_deg_s_lookup: Optional[Dict[int, np.ndarray]] = None,
 ) -> List[Dict[str, Any]]:
     """Extract kinematics only for the actor tagged in the event window.
 
     Restricts extraction strictly to target_player_id = int(row["player_id"]),
     eliminating background walking/jogging noise from passive bystanders.
 
-    ``distance_lookup`` / ``zone_lookup`` are the O(1) per-player workload
-    tables from tracking_workload.py (cumulative distance and per-speed-zone
-    minutes); pass through the value at the event's start frame or NaN.
+    ``distance_lookup`` / ``zone_lookup`` / ``accel_lookup`` /
+    ``speed_lookup`` / ``turn_radius_xy_lookup`` / ``turn_speed_deg_s_lookup``
+    are the O(1) per-player workload tables from tracking_workload.py
+    (cumulative distance, per-speed-zone minutes, per-frame tangential
+    acceleration, per-frame smoothed speed, per-frame planar turning radius,
+    and per-frame course-turn speed); cumulative values are attached at the
+    event's start frame, window metrics over [frame_start, frame_end] —
+    NaN when unavailable.
     """
     target_player_id = row.get("player_id")
     if target_player_id is None:
@@ -333,6 +345,39 @@ def extract_event_features(
         else {name: float("nan") for name in SPEED_ZONE_NAMES}
     )
 
+    # Peak tangential acceleration / deceleration (positive magnitude) over
+    # the event window, from the tracking-extrapolated per-frame series
+    # (NaN when unavailable).
+    peak_accel_mps2, peak_decel_mps2 = (
+        get_peak_accel_decel(accel_lookup, pid, start_frame, end_frame)
+        if accel_lookup is not None
+        else (float("nan"), float("nan"))
+    )
+
+    # Peak smoothed speed over the event window (NaN when unavailable).
+    peak_speed_mps = (
+        get_peak_speed_mps(speed_lookup, pid, start_frame, end_frame)
+        if speed_lookup is not None
+        else float("nan")
+    )
+
+    # Min/max planar turning radius over the event window (NaN when no
+    # frame in the window has a valid turn — below the speed gate or
+    # straight running).
+    min_turn_radius_xy_m, max_turn_radius_xy_m = (
+        get_turn_radius_xy_m(turn_radius_xy_lookup, pid, start_frame, end_frame)
+        if turn_radius_xy_lookup is not None
+        else (float("nan"), float("nan"))
+    )
+
+    # Mean/max absolute course-turn speed (deg/s) over the event window,
+    # computed at all speeds (NaN when no valid frames in the window).
+    course_turn_speed_mean_deg_s, course_turn_speed_max_deg_s = (
+        get_turn_speed_deg_s(turn_speed_deg_s_lookup, pid, start_frame, end_frame)
+        if turn_speed_deg_s_lookup is not None
+        else (float("nan"), float("nan"))
+    )
+
     return [{
         "match_id": match_id,
         "player_id": pid,
@@ -345,6 +390,13 @@ def extract_event_features(
         "cum_min_run": zone_metrics["run"],
         "cum_min_hsr": zone_metrics["hsr"],
         "cum_min_sprint": zone_metrics["sprint"],
+        "peak_accel_mps2": peak_accel_mps2,
+        "peak_decel_mps2": peak_decel_mps2,
+        "peak_speed_mps": peak_speed_mps,
+        "min_turn_radius_xy_m": min_turn_radius_xy_m,
+        "max_turn_radius_xy_m": max_turn_radius_xy_m,
+        "course_turn_speed_mean_deg_s": course_turn_speed_mean_deg_s,
+        "course_turn_speed_max_deg_s": course_turn_speed_max_deg_s,
         "duration_s": duration_s,
         "event_subtype": event_subtype,
         "start_frame": start_frame,
@@ -379,16 +431,20 @@ def build_features_for_match(
 
     offsets = get_line_offsets(jsonl_path, force_rebuild=force_rebuild_index)
 
-    # Precompute cumulative distance and speed-zone minutes lookups for fast
-    # O(1) query per event.
-    distance_lookup = get_or_build_cumulative_distance_table(
+    # Precompute workload lookups (cumulative distance, speed-zone minutes,
+    # per-frame tangential acceleration, per-frame smoothed speed,
+    # per-frame turning radius and course turn speed) for fast O(1) query
+    # per event.
+    workload_tables = get_or_build_workload_tables(
         match_id=match_id,
         root_dir=root_dir,
     )
-    zone_lookup = get_or_build_speed_zone_table(
-        match_id=match_id,
-        root_dir=root_dir,
-    )
+    distance_lookup = workload_tables["distance"]
+    zone_lookup = workload_tables["zones"]
+    accel_lookup = workload_tables["accel"]
+    speed_lookup = workload_tables["speed"]
+    turn_radius_xy_lookup = workload_tables["turn_radius_xy"]
+    turn_speed_deg_s_lookup = workload_tables["turn_speed_deg_s"]
 
     # Read events lazily with Polars; optionally filter by event_type_id.
     events = pl.read_csv(events_path)
@@ -402,6 +458,10 @@ def build_features_for_match(
             jsonl_path, match_id, event_index, row, team_map, offsets,
             distance_lookup=distance_lookup,
             zone_lookup=zone_lookup,
+            accel_lookup=accel_lookup,
+            speed_lookup=speed_lookup,
+            turn_radius_xy_lookup=turn_radius_xy_lookup,
+            turn_speed_deg_s_lookup=turn_speed_deg_s_lookup,
         )
         all_rows.extend(rows)
 
