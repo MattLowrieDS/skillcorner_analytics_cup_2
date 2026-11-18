@@ -1,312 +1,401 @@
-# SkillCorner Open Data — Body Pose
+# Biomechanical Feature Engineering (`feature_eng.py`)
 
-3D body-pose data derived from broadcast video, released alongside the
-[SkillCorner Open Data](https://github.com/SkillCorner/opendata) repository as a
-joint initiative between [SkillCorner](https://skillcorner.com) and
-[PySport](https://pysport.org/).
+This section documents the streaming feature extraction pipeline implemented in [`feature_eng.py`](feature_eng.py), which processes the SkillCorner 25 fps 3D body pose tracking data and 10 fps match tracking data into event-level kinematic feature tables.
 
-> **Initial testing release.** Two matches, published so the community can work
-> with the format and tell us what is useful before we consider a wider release.
-> Feedback is genuinely wanted — open an issue on the
-> [opendata repo](https://github.com/SkillCorner/opendata/issues) or reply in the
-> Community tab here.
+---
 
-## What is in here
+## 1. Pipeline Architecture & Design Principles
 
-| File | Match | Size |
+The feature engineering pipeline transforms raw multi-gigabyte broadcast computer-vision data into clean, event-level biomechanical summaries while adhering to strict operational constraints:
+
+1. **Target-Actor Isolation:** For each event in the `opendata` dynamic events feed (restricted to off-ball runs, `event_type_id == 1`), kinematics are extracted **only for the active target player** (`target_player_id = int(row["player_id"])`). This eliminates background noise from passive bystanders (e.g., walking defenders or stationary goalkeepers).
+2. **Streaming Byte-Offset Seeking:** To avoid loading entire ~3.1 GB `.jsonl` files into memory, precomputed line byte offsets (`get_line_offsets`) allow $O(1)$ random-access seeking directly to the event's start frame.
+3. **Error Filtering (`p90_mae_cm`):** To avoid corrupted derivatives or noise on joint extremities, any joint observation where the estimated 90th percentile mean absolute error exceeds $20.0\text{ cm}$ (`MAX_ERROR_CM = 20.0`) is filtered to `NaN`.
+4. **Centroid-Relative Coordinate Handling:** Joint vertical coordinates ($z$) represent pose geometry relative to player root/centroid, never absolute elevation above the pitch plane. Stride metrics and speeds are computed exclusively in the horizontal $(x, y)$ pitch plane.
+5. **Quality Gating:** Events with insufficient joint coverage (`coverage <= 0.0` or `NaN`) are dropped before model ingestion.
+
+---
+
+## 2. Compiled Kinematic Features & Fatigue Rationale
+
+The pipeline extracts **12 core kinematic features** per event. Below is the physiological, biomechanical, and modeling rationale for each feature:
+
+### Locomotion Speed & Neuromuscular Output
+* **`midhip_speed_mean` (Mean Mid-Hip Horizontal Speed, m/s):**
+  * *Computation:* Finite-difference Euclidean displacement of the `midHip` joint in the $(x, y)$ plane across consecutive valid frames, divided by $\Delta t$ at 25 fps.
+  * *Fatigue Rationale & Model Role:* Sustainable running speed diminishes as high-energy phosphagen stores deplete and peripheral neuromuscular fatigue accumulates. In the Bayesian model, this variable serves as the **Anchor Feature** ($\phi_{\text{anchor}} \equiv -1.0$). Fixing its loading to $-1.0$ resolves factor sign reflection and scale indeterminacy, guaranteeing that positive values of the latent variable $f_{\text{latent}}$ unambiguously represent increasing fatigue.
+* **`midhip_speed_max` (Maximum Mid-Hip Horizontal Speed, m/s):**
+  * *Computation:* Peak instantaneous horizontal velocity attained during the event window.
+  * *Fatigue Rationale:* Reflects peak anaerobic neuromuscular capacity and fast-twitch motor unit recruitment. When players experience fatigue, their ability to reach top-end sprinting speed is impaired earlier and more severely than submaximal cruising speed.
+
+### Gait Geometry & Stride Mechanics
+* **`stride_mean` (Mean Stride Length, m):**
+  * *Computation:* Frame-by-frame Euclidean distance between left and right feet (`lAnkle` / `rAnkle`, with `lHeel` / `rHeel` fallback) in the horizontal plane during locomotion. Frames during high leg lifts (where foot $z$ exceeds knee level) are excluded to reject kicking motions.
+  * *Fatigue Rationale:* Stride length depends directly on hip extension power, hamstring elastic energy recoil, and propulsive ground reaction force at toe-off. As lower-limb muscular fatigue develops, athletes lose propulsive force, leading to a measurable shortening of stride length.
+* **`stride_median` (Median Stride Length, m):**
+  * *Computation:* Median foot-to-foot horizontal separation across valid frames in the event.
+  * *Fatigue Rationale:* Provides a robust measure of central gait geometry that is resilient against transient foot occlusions, tracking jitter, or brief deceleration steps at the start/end of a run.
+* **`stride_max` (Maximum Peak Stride Length, m):**
+  * *Computation:* Peak foot-to-foot separation observed during the event.
+  * *Fatigue Rationale:* Tests whether a player can achieve full mechanical extension during maximum effort. Loss of peak stride length indicates mechanical tightening and reduced hip/knee range of motion during terminal swing.
+
+### Step Turnover & Cadence
+* **`steps_total` (Total Foot Strikes):**
+  * *Computation:* Detected via peak prominence analysis on the Savitzky-Golay smoothed foot-separation time-series, gated by a minimum locomotion speed ($0.35\text{ m/s}$) to eliminate stationary fidgeting.
+  * *Fatigue Rationale:* Quantifies step volume within the event. When running at a given speed, fatigued players often alter their stride-to-cadence ratio, taking more steps to cover equivalent distance.
+* **`cadence_spm` (Cadence, Steps per Minute):**
+  * *Computation:* Mean turnover frequency ($60 / \Delta t_{\text{step}}$) across consecutive detected foot strikes.
+  * *Fatigue Rationale:* Cadence and stride length are dynamically coupled. A classical biomechanical fatigue compensation is a "shuffling" gait pattern: as muscular force per stride wanes, players elevate cadence (shorter, quicker steps) to maintain forward velocity until central fatigue causes cadence collapse.
+
+### Joint Kinematics & Dynamic Flexibility
+* **`knee_left_mean` & `knee_right_mean` (Mean Left / Right Knee Flexion Angle, degrees):**
+  * *Computation:* Perspective-invariant 3D planar angle between vectors $(\text{Knee} \to \text{Hip})$ and $(\text{Knee} \to \text{Ankle})$ using 3D dot products. Converted to biomechanical flexion convention ($0^\circ = \text{straight leg}$, increasing as knee bends).
+  * *Fatigue Rationale:* Quadriceps and hamstring fatigue alters knee flexion during both stance (shock absorption) and swing phase (heel pull toward buttocks). Tracking left and right knee flexion independently also captures bilateral asymmetries that emerge or worsen as fatigue accumulates—a key marker of neuromuscular degradation and injury vulnerability.
+* **`knee_flexion_range` (Knee Flexion Dynamic Range, degrees):**
+  * *Computation:* Difference between maximum and minimum knee flexion angles ($\max - \min$) across both limbs during the event.
+  * *Fatigue Rationale:* Directly measures dynamic joint excursion. Fatigue induces joint stiffness and limits active muscle elongation, compressing the range of motion into a rigid, restricted gait pattern.
+
+### Pelvic Control & Agility
+* **`hip_orient_mean_abs` (Mean Absolute Pelvic Orientation, degrees):**
+  * *Computation:* Angle of the pelvic transverse axis (`lHip` to `rHip`, using `midHip` as fallback) in the horizontal plane relative to pitch coordinates.
+  * *Fatigue Rationale:* Core, gluteal, and hip stabilizer fatigue impairs pelvic stability. As trunk and pelvic control deteriorates, players exhibit greater pelvic rotation, lateral sway, and directional instability during linear runs.
+* **`turning_mean_abs` (Mean Absolute Turning Velocity, deg/s):**
+  * *Computation:* Time derivative of pelvic yaw angle computed via Savitzky-Golay numerical smoothing with phase unwrapping to prevent $360^\circ$ jump artifacts.
+  * *Fatigue Rationale:* Changing direction requires eccentric muscular braking, adductor force, and rapid re-acceleration. Under accumulated fatigue, turning angular velocity slows significantly due to reduced lateral force absorption and diminished reactive strength.
+
+---
+
+## 3. Workload, Contextual & Quality Metadata
+
+In addition to kinematic features, `feature_eng.py` extracts contextual covariates necessary for the Bayesian model:
+
+| Metadata Field | Source / Computation | Role in Fatigue Model |
 |---|---|---|
-| `raw/1925299.jsonl.zip` | Brisbane Roar v Perth Glory, 2024-12-21 | 595 MB |
-| `raw/1996435.jsonl.zip` | Sydney FC v Adelaide United, 2025-02-01 | 614 MB |
+| `cum_total_distance_m` | Cumulative distance covered from 10 fps tracking up to event start frame | **Primary Workload Covariate:** Normalized ($t_i = \text{distance} / 10{,}000\text{ m}$) to drive the latent fatigue trajectory $f(t) = \alpha_p + \beta_p \cdot t$. |
+| `duration_s` | Elapsed time of the event window in seconds | **Contextual Covariate:** Standardized and regressed via $\gamma_{\text{dur}}$ to prevent event duration from confounding stride counts and speeds. |
+| `event_subtype` | Tactical classification from dynamic events feed (e.g. cross, run, sprint) | **Contextual Covariate:** Regressed via categorical effects $\gamma_{\text{subtype}}$ to isolate tactical movement demands from physical fatigue. |
+| `minute_start` & `period` | Match timestamp and half (1 or 2) | Provides chronological alignment and match timeline verification. |
+| `coverage` | Fraction of event frames with non-NaN joint detections | **Quality Filter:** Excludes occluded or unreliable tracking frames from model training. |
 
-Each archive contains one `.jsonl` file — one JSON object per video frame,
-about 3.3 GB uncompressed. Both matches are from the Australian A-League
-2024/2025 season (competition edition 870), and **both already have tracking,
-dynamic events and phases of play published** in the opendata repo, so pose can
-be joined to the rest of the data for the same games.
+---
 
-## Record structure
+## Summary of Compiled Features
 
-One object per frame:
+| Feature Name | Category | Units | Primary Physiological / Biomechanical Mechanism |
+|---|---|---|---|
+| `midhip_speed_mean` | Locomotion | $\text{m/s}$ | Neuromuscular power output; **Anchor feature** ($\phi \equiv -1.0$). |
+| `midhip_speed_max` | Locomotion | $\text{m/s}$ | Peak anaerobic capacity & fast-twitch recruitment. |
+| `stride_mean` | Gait Geometry | $\text{m}$ | Propulsive ground reaction force & hip extension drive. |
+| `stride_median` | Gait Geometry | $\text{m}$ | Robust central gait length metric. |
+| `stride_max` | Gait Geometry | $\text{m}$ | Full terminal swing phase extension capability. |
+| `steps_total` | Turnover | count | Step volume; detects gait compensation patterns. |
+| `cadence_spm` | Turnover | steps/min | Step turnover frequency; detects shuffling compensation. |
+| `knee_left_mean` | Joint Angles | degrees | Left leg quad/hamstring fatigue & swing phase drive. |
+| `knee_right_mean` | Joint Angles | degrees | Right leg mechanics & bilateral fatigue asymmetry. |
+| `knee_flexion_range` | Joint Flexibility | degrees | Active joint dynamic excursion vs. stiffness. |
+| `hip_orient_mean_abs` | Core Stability | degrees | Pelvic stabilization & trunk control integrity. |
+| `turning_mean_abs` | Agility | $\text{deg/s}$ | Lateral eccentric braking power & rotational agility. |
+| `cum_total_distance_m` | Workload | $\text{m}$ | External physical workload driving fatigue trajectory $t$. |
+| `duration_s` | Context | $\text{s}$ | Event duration covariate ($\gamma_{\text{dur}}$). |
+| `event_subtype` | Context | string | Tactical movement subtype covariate ($\gamma_{\text{subtype}}$). |
 
-```json
-{
-  "frame": 2438,
-  "timestamp": "00:01:36.52",
-  "period": 1,
-  "ball_data": {"x": 0.35, "y": -22.22, "z": 7.074, "is_detected": true},
-  "possession": {"player_id": null, "group": "away team"},
-  "image_corners_projection": {"x_top_left": -44.26, "y_top_left": 39.0, "...": "..."},
-  "player_data": [
-    {
-      "player_id": 809166,
-      "x": -17.36,
-      "y": -22.06,
-      "is_detected": true,
-      "joints": {
-        "lAnkle": {"xyz": [-25.042, 0.86, 0.204], "p90_mae_cm": 12.39},
-        "lEar":   {"xyz": [-25.016, 0.815, 1.809], "p90_mae_cm": 9.29},
-        "...": "..."
-      }
-    }
-  ]
-}
+---
+
+# Hierarchical Bayesian Fatigue Model
+
+This document provides a comprehensive technical reference for the Hierarchical Bayesian Fatigue Model implemented in [`fatigue_model.py`](fatigue_model.py). 
+
+The model tracks latent physical fatigue accumulation across professional football matches by synthesizing multi-dimensional 3D kinematic body-pose features and tracking workload metrics, while accounting for event context and hierarchical clustering across matches and players.
+
+---
+
+## Table of Contents
+
+1. [Executive Overview & Modeling Strategy](#1-executive-overview--modeling-strategy)
+2. [Model Hierarchy & Architecture (DAG)](#2-model-hierarchy--architecture-dag)
+3. [Coordinates, Dimensions & Index Mappings](#3-coordinates-dimensions--index-mappings)
+4. [Data Inputs & Preprocessing](#4-data-inputs--preprocessing)
+5. [Mathematical Formulation & Parameter Definitions](#5-mathematical-formulation--parameter-definitions)
+   - [5.1 Match-Level Hyperpriors](#51-match-level-hyperpriors)
+   - [5.2 Player-Level Parameters (Partial Pooling)](#52-player-level-parameters-partial-pooling)
+   - [5.3 Latent Fatigue State (`f_latent`)](#53-latent-fatigue-state-f_latent)
+   - [5.4 Contextual Covariates (Duration & Subtype)](#54-contextual-covariates-duration--subtype)
+   - [5.5 Factor Loadings & Identifiability Constraints (`phi`)](#55-factor-loadings--identifiability-constraints-phi)
+   - [5.6 Measurement Intercepts (`lam`)](#56-measurement-intercepts-lam)
+   - [5.7 Observation Likelihood (`y_obs`)](#57-observation-likelihood-y_obs)
+6. [Summary Table of Model Parameters](#6-summary-table-of-model-parameters)
+7. [Inference Engine & Toolchain Fallbacks](#7-inference-engine--toolchain-fallbacks)
+8. [Out-of-Sample Holdout Inference & Projection](#8-out-of-sample-holdout-inference--projection)
+9. [Visualisation & Interpretability](#9-visualisation--interpretability)
+
+---
+
+## 1. Executive Overview & Modeling Strategy
+
+Physical fatigue in sports is a **latent construct**: it cannot be directly measured with a single sensor, but it manifests across several observable physical, kinematic, and physiological channels. 
+
+The model addresses this challenge using a **hierarchical latent-factor model** with partial pooling:
+- **Hierarchical Partial Pooling (`Event → Player → Match`):** Players have individual baseline capacities ($\alpha_p$) and rates of fatigue accumulation ($\beta_p$), which are partially pooled toward their respective match populations ($\mu_m, \nu_m$). This prevents overfitting for players with few observations while preserving individual differences.
+- **Factor Loading Decomposition:** Multiple kinematic indicators (stride length, cadence, knee flexion, velocities) load onto a single unobserved 1D fatigue state ($f_{\text{latent}}$).
+- **Identification Anchor:** Factor models suffer from sign reflection (flipping signs of both loadings and latent factors produces an identical likelihood) and scale indeterminacy. The model fixes this by anchoring the loading of running speed (`midhip_speed_mean`) strictly to **$-1.0$**. Because running speed diminishes as fatigue increases, a positive $\beta_p$ unambiguously corresponds to fatigue accumulation.
+- **Context Normalization:** Observed kinematics vary by tactical situation (e.g. sprinting vs. walking, passing vs. crossing) and duration. Regressing on event subtype and standardized duration isolates true fatigue from tactical context.
+
+---
+
+## 2. Model Hierarchy & Architecture (DAG)
+
+The directed acyclic graph below illustrates the parameter dependencies and data flow:
+
+```mermaid
+flowchart TD
+    subgraph MatchLevel ["Match Level (Hyperpriors)"]
+        mu_match["mu_match (Baseline Mean)"]
+        sigma_match["sigma_match (Baseline Spread)"]
+        nu_match["nu_match (Fatigue Rate Mean)"]
+        tau_match["tau_match (Fatigue Rate Spread)"]
+    end
+
+    subgraph PlayerLevel ["Player Level (Partial Pooling)"]
+        alpha_p["alpha_p (Player Baseline Intercept)"]
+        beta_p["beta_p (Player Fatigue Slope)"]
+    end
+
+    subgraph EventLevel ["Event Level (Latent State & Covariates)"]
+        t["match_progress (Normalized Distance)"]
+        f_latent["f_latent = alpha_p + beta_p * t"]
+        duration["Standardized Duration"]
+        subtype["Event Subtype"]
+        gamma_dur["gamma_dur (Duration Effect)"]
+        gamma_sub["gamma_subtype (Subtype Effect)"]
+        cov_eff["covariate_effect"]
+    end
+
+    subgraph FactorMeasurement ["Measurement Model (Feature Level)"]
+        lam["lam (Feature Intercept)"]
+        phi_anchor["phi_anchor = -1.0 (Fixed Anchor)"]
+        phi_free["phi_free (Estimated Loadings)"]
+        phi["phi (Factor Loadings)"]
+        sigma["sigma (Residual Noise)"]
+        mu["Expected Mean: mu = lam + phi * f_latent + cov_eff"]
+        y_obs["y_obs (Standardized Kinematic Features)"]
+    end
+
+    mu_match --> alpha_p
+    sigma_match --> alpha_p
+    nu_match --> beta_p
+    tau_match --> beta_p
+
+    alpha_p --> f_latent
+    beta_p --> f_latent
+    t --> f_latent
+
+    duration --> cov_eff
+    gamma_dur --> cov_eff
+    subtype --> cov_eff
+    gamma_sub --> cov_eff
+
+    f_latent --> mu
+    cov_eff --> mu
+    lam --> mu
+    phi_anchor --> phi
+    phi_free --> phi
+    phi --> mu
+
+    mu --> y_obs
+    sigma --> y_obs
 ```
 
-Coordinates are in **metres**, origin at the centre of the pitch, x along the
-long axis and y along the short axis — the same convention as the tracking data
-in the opendata repo.
+---
 
-> **`z` is not a height above the pitch.** It is accurate *relative to the
-> player's centroid*, but not necessarily in the pitch coordinate system, so it
-> can be negative. Treat it as pose geometry rather than elevation. This will
-> improve with future Body Pose enhancements.
+## 3. Coordinates, Dimensions & Index Mappings
 
-Note that `ball_data` also carries `z`, which the 10 fps tracking files do not.
+The PyMC model defines explicit named coordinates:
 
-The 2D `x`/`y` positions in this file are the standard tracking positions
-**interpolated** up to 25 fps, not native 25 fps measurements.
+| Coordinate | Dimension Size | Description |
+|---|---|---|
+| `event` | $N_{\text{events}}$ | Total number of discrete physical event instances modeled. |
+| `feature` | $K_{\text{features}}$ (default: 12) | Number of kinematic features evaluated. |
+| `match` | $M_{\text{matches}}$ | Number of distinct matches in the training set. |
+| `player` | $P_{\text{players}}$ | Number of distinct players in the training set. |
+| `subtype` | $S_{\text{subtypes}}$ | Number of discrete tactical event classifications (e.g. run, sprint). |
 
-### The 29 joints
+### Index Arrays for Broadcasting
+- `player_idx`: Maps each event row $i \in [0, N-1]$ to its corresponding player index $p \in [0, P-1]$.
+- `match_idx`: Maps each event row $i$ to its corresponding match index $m \in [0, M-1]$.
+- `player_match_idx`: Maps each unique player $p$ to their specific match $m$, ensuring that player-level random effects are pooled to their own match's hyperpriors.
+- `subtype_idx`: Maps each event row $i$ to its integer categorical subtype index $s \in [0, S-1]$.
 
-`nose`, `neck`, `lEye`, `rEye`, `lEar`, `rEar`, `lShoulder`, `rShoulder`,
-`lElbow`, `rElbow`, `lWrist`, `rWrist`, `lThumb`, `rThumb`, `lPinky`, `rPinky`,
-`midHip`, `lHip`, `rHip`, `lKnee`, `rKnee`, `lAnkle`, `rAnkle`, `lHeel`,
-`rHeel`, `lBigToe`, `rBigToe`, `lSmallToe`, `rSmallToe`
+---
 
-### `p90_mae_cm`
+## 4. Data Inputs & Preprocessing
 
-Every joint carries its own accuracy estimate: the 90th-percentile mean absolute
-error in centimetres. Typical values run **7–15 cm**, varying by joint — torso
-and head landmarks are more reliable than extremities. Use it to filter: joints
-with a high `p90_mae_cm` should not be trusted for fine-grained biomechanics.
+Inputs are prepared via `_to_model_inputs()` from feature tables generated by [`feature_eng.py`](feature_eng.py):
 
-This also means positions are reported to millimetre precision but are only
-accurate to a handful of centimetres. Do not read more into the decimals than
-the error estimate supports.
+### 1. Kinematic Features ($Y$)
+The default feature set comprises 12 pose and movement metrics:
+1. `stride_mean`: Mean stride length (m).
+2. `stride_median`: Median stride length (m).
+3. `stride_max`: Maximum peak stride length (m).
+4. `steps_total`: Total step count during the event.
+5. `cadence_spm`: Step frequency / cadence (steps per minute).
+6. `knee_left_mean`: Left knee flexion angle mean (degrees).
+7. `knee_right_mean`: Right knee flexion angle mean (degrees).
+8. `knee_flexion_range`: Range of knee flexion (degrees).
+9. `hip_orient_mean_abs`: Mean absolute hip rotation/orientation angle (degrees).
+10. `turning_mean_abs`: Mean absolute angular turning rate.
+11. `midhip_speed_mean`: Mean running speed computed from the mid-hip joint (m/s) — **The Anchor Feature**.
+12. `midhip_speed_max`: Maximum peak mid-hip running speed (m/s).
 
-## Frame rate — read this before joining to tracking
+**Standardization ($z$-scoring):**
+$$y_{i, k} = \frac{y^{\text{raw}}_{i, k} - \bar{y}_k}{s_k}$$
+Each feature is centered to zero-mean and unit-variance. This stabilizes Hamiltonian Monte Carlo (HMC) sampling and allows standard Normal/HalfNormal priors across features.
 
-**Pose is 25 fps. The tracking data in the opendata repo is 10 fps.** The frame
-numbering differs accordingly: this file runs to frame 153,252 for a match whose
-tracking file ends at frame 61,300.
+### 2. Match Progress Covariate ($t$)
+- Normalized physical workload progress derived from cumulative distance:
+  $$t_i = \frac{\text{cum\_total\_distance\_m}_i}{10{,}000\text{ m}}$$
+- If cumulative distance is absent, falls back to chronological progress $t_i = \frac{i}{N}$.
 
-Both cover the same wall-clock time, so:
+### 3. Event Duration Covariate ($d$)
+- Standardized duration: $d_i = \frac{\text{duration\_s}_i - \bar{d}}{s_d}$.
 
-```
-pose_frame = 2.5 * tracking_frame
-```
+---
 
-Every **5th pose frame** (a multiple of 5) lands exactly on an **even-numbered
-tracking frame**. Those are the frames where pose and tracking align without
-interpolation.
+## 5. Mathematical Formulation & Parameter Definitions
 
-## Coverage
+### 5.1 Match-Level Hyperpriors
+Hierarchical distributions representing baseline fatigue and fatigue progression across matches:
 
-Pose is not available for every player in every frame — it requires the player
-to be visible and resolvable in the broadcast image. For match 1925299:
+$$\mu_{\text{match}}[m] \sim \text{Normal}(0.0, 1.0), \quad m = 1, \dots, M$$
+$$\sigma_{\text{match}}[m] \sim \text{HalfNormal}(1.0), \quad m = 1, \dots, M$$
+$$\nu_{\text{match}}[m] \sim \text{Normal}(0.0, 0.5), \quad m = 1, \dots, M$$
+$$\tau_{\text{match}}[m] \sim \text{HalfNormal}(0.5), \quad m = 1, \dots, M$$
 
-| | |
-|---|---|
-| Frames in file | 153,252 |
-| Frames with at least one pose | 106,757 (69.7%) |
-| Player-frames total | 4,902,560 |
-| Player-frames with pose | 1,540,715 (31.4%) |
-| Average players with pose, per frame that has any | 14.4 |
-| Total joint observations | 44,680,735 |
+- $\mu_{\text{match}}$: Expected kickoff baseline fatigue in match $m$.
+- $\sigma_{\text{match}}$: Inter-player heterogeneity in baseline fatigue within match $m$.
+- $\nu_{\text{match}}$: Expected rate of fatigue accumulation across players in match $m$.
+- $\tau_{\text{match}}$: Inter-player variation in fatigue accumulation rate within match $m$.
 
-A player's `joints` field is `null` when pose could not be resolved for them in
-that frame, while their `x`/`y` position may still be present. Expect gaps when
-players are off-camera, occluded, or in a crowd.
+### 5.2 Player-Level Parameters (Partial Pooling)
+Each player has an individual intercept and accumulation rate keyed by their match:
 
-## Limitations
+$$\alpha_p[p] \sim \text{Normal}\left(\mu_{\text{match}}[\text{player\_match\_idx}[p]],\, \sigma_{\text{match}}[\text{player\_match\_idx}[p]]\right)$$
+$$\beta_p[p] \sim \text{Normal}\left(\nu_{\text{match}}[\text{player\_match\_idx}[p]],\, \tau_{\text{match}}[\text{player\_match\_idx}[p]]\right)$$
 
-* Body Pose is only provided for detected players.
-* Position on the z-axis is accurate relatively to the player's centroid, but
-  not necessarily in the pitch coordinate system. This will come with future
-  Body Pose enhancements.
-* XY Tracking data and Body Pose are generated separately. This can cause minor
-  misalignments between the XY attributes (positions, `is_detected` flag) and
-  the Body Pose joints.
+- $\alpha_p$: Latent baseline state of player $p$ at kickoff ($t = 0$).
+- $\beta_p$: Rate of fatigue accumulation per $10\text{ km}$ of match workload. $\beta_p > 0$ indicates increasing fatigue over the course of the match.
 
-## Loading
+### 5.3 Latent Fatigue State (`f_latent`)
+The deterministic fatigue trajectory for event $i$ associated with player $p(i)$ at progress $t_i$:
 
-The archives are large, so download rather than stream:
+$$f_{\text{latent}}[i] = \alpha_p[p(i)] + \beta_p[p(i)] \cdot t_i$$
 
-```python
-import json
-import zipfile
+Stored as a PyMC `Deterministic` variable tracked across all posterior draws.
 
-from huggingface_hub import hf_hub_download
+### 5.4 Contextual Covariates (Duration & Subtype)
+Kinematics vary due to event type and length rather than fatigue alone:
 
-path = hf_hub_download(
-    repo_id="SkillCorner/opendata-bodypose",
-    filename="raw/1925299.jsonl.zip",
-    repo_type="dataset",
-)
+$$\gamma_{\text{dur}}[k] \sim \text{Normal}(0.0, 1.0), \quad k = 1, \dots, K$$
+$$\gamma_{\text{subtype}}[k, s] \sim \text{Normal}(0.0, 1.0), \quad k = 1, \dots, K,\; s = 1, \dots, S$$
 
-with zipfile.ZipFile(path) as z:
-    with z.open("1925299.jsonl") as fh:
-        for line in fh:
-            frame = json.loads(line)
-            for player in frame["player_data"]:
-                if player["joints"]:
-                    ...  # 29 joints, each with xyz and p90_mae_cm
-```
+The combined contextual adjustment for feature $k$ on event $i$ is:
+$$\text{covariate\_effect}_{k, i} = \gamma_{\text{dur}}[k] \cdot d_i + \gamma_{\text{subtype}}[k, \text{subtype\_idx}[i]]$$
 
-Reading the whole match into memory as JSON is not advisable — process it frame
-by frame, or convert the parts you need into a columnar format first.
+### 5.5 Factor Loadings & Identifiability Constraints (`phi`)
+The factor loading $\phi_k$ defines how strongly and in what direction feature $k$ changes with respect to latent fatigue:
 
-## Derived per-player workload features
+- **Anchor Feature (`midhip_speed_mean`):**
+  $$\phi_{\text{anchor}} \equiv -1.0 \quad (\text{constant})$$
+  Anchoring fixes both the sign indeterminacy (preventing MCMC label switching) and the scale of $f_{\text{latent}}$. Since physical fatigue decreases running velocity, a $-1.0$ loading ensures positive latent values strictly mean *more fatigued*.
+- **Free Factor Loadings:**
+  $$\phi_{\text{free}}[j] \sim \text{Normal}(0.0, 1.0), \quad j = 1, \dots, K - 1$$
+- Concatenated via PyTensor into vector $\phi \in \mathbb{R}^K$.
 
-This repo also derives cumulative per-player workload metrics from the
-[10 fps tracking data](https://github.com/SkillCorner/opendata) in the
-opendata repo, and attaches them to each event row in the feature tables
-(`.cache/features/`). Cumulative metrics are attached at the event's
-**start frame**; peak acceleration/deceleration, peak smoothed speed,
-turning-radius extrema and course-turn speed are computed over the **whole
-event window** (`frame_start` → `frame_end`):
+### 5.6 Measurement Intercepts (`lam`)
+Feature baseline levels representing expected standardized feature values when fatigue and covariates are zero:
 
-| Feature | Definition |
-|---|---|
-| `cum_total_distance_m` | cumulative distance covered (m), starting at 0 at first detection |
-| `cum_min_jog` | cumulative minutes spent at **≤ 14 km/h** |
-| `cum_min_run` | cumulative minutes spent at **15–19 km/h** |
-| `cum_min_hsr` | cumulative minutes spent at **20–24 km/h** (high-speed running) |
-| `cum_min_sprint` | cumulative minutes spent at **≥ 25 km/h** |
-| `peak_accel_mps2` | peak tangential acceleration over the event window (m/s²); `nanmax` of the per-frame series |
-| `peak_decel_mps2` | peak tangential deceleration over the event window (m/s²), as a positive magnitude (≥ 0); `max(0, -nanmin(...))` |
-| `peak_speed_mps` | peak smoothed speed over the event window (m/s); `nanmax` of the per-frame series |
-| `min_turn_radius_xy_m` | tightest turning radius over the event window (m); `nanmin` of the per-frame planar radius |
-| `max_turn_radius_xy_m` | widest turning radius over the event window (m); `nanmax` of the per-frame planar radius |
-| `course_turn_speed_mean_deg_s` | mean absolute angular speed of the course heading over the event window (degrees/s) |
-| `course_turn_speed_max_deg_s` | max absolute angular speed of the course heading over the event window (degrees/s) |
+$$\lambda[k] \sim \text{Normal}(0.0, 1.0), \quad k = 1, \dots, K$$
 
-The four speed zones are SkillCorner's standard categories and are
-end-exclusive (exactly 25 km/h counts as sprinting). Each step of the
-extrapolated 10 fps tracking falls into exactly one zone — stillness
-(0 m/s) lands in `cum_min_jog`. Step speeds use the same quality filters as
-the distance metric: no accumulation across period boundaries, steps spanning
-more than 20 frames are skipped, and teleport-like steps (mean speed > 12 m/s)
-are rejected.
+### 5.7 Observation Likelihood (`y_obs`)
+The linear predictor for feature $k$ on event $i$ is:
 
-**Acceleration derivation.** Per valid step a gap-average speed is recorded
-(anti-teleport-rejected steps count as missing). The per-player speed series
-is smoothed with a centered 5-frame (0.5 s) NaN-aware moving average whose
-windows are clipped at run boundaries, so smoothing never bridges invalid
-steps, period transitions, detection gaps or substitute baselines. Tangential
-acceleration is the first difference of the smoothed speed divided by the
-elapsed time (0.1 s per frame for consecutive frames). Individual frames with
-|a| > 9 m/s² are treated as outliers and set to missing. Acceleration is
-deliberately **not** forward-filled into the frame-indexed lookup — frames
-without a valid value remain NaN. Peak deceleration is reported as a
-positive magnitude clipped at zero, so `peak_decel_mps2 >= 0` always. Both
-peaks are NaN when the event window contains no valid acceleration frames.
+$$\mu_{k, i} = \lambda_k + \phi_k \cdot f_{\text{latent}}[i] + \text{covariate\_effect}_{k, i}$$
 
-**Smoothed speed derivation.** The same smoothed speed series that feeds
-acceleration (step speeds smoothed with a centered 5-frame NaN-aware moving
-average, windows clipped at run boundaries) is cached per frame as `speed_mps`.
-`peak_speed_mps` is the window `nanmax` of that series, in m/s. Like
-acceleration it is never forward-filled — frames without a valid step remain
-NaN — and it is NaN for an event window with no valid speed frames. Because
-the cached series is smoothed, the peak reads slightly under the raw
-instantaneous maximum; that is deliberate (robust to single-frame
-interpolation artifacts in the extrapolated feed). Note the raw step speeds in
-the speed gate (`cum_min_sprint` etc.) are unsmoothed, so zone minutes and
-`peak_speed_mps` are not directly comparable at the margin.
+The model supports two likelihood specifications:
 
-**Turning-radius derivation.** Per valid step, the x and y positions are
-recorded (rejected teleports are missing). Both axes are smoothed with the
-same centered 5-frame NaN-aware moving average, never bridging invalid
-frames/period boundaries. Per interior frame, speed `v` and heading `θ` are
-derived from the smoothed positions; angular velocity `ω` from the unwrapped
-heading differences; and `R = v / |ω|`. R is only computed when `v >= 4.17 m/s`
-(15 km/h — the SkillCorner jogging boundary); slower frames carry no reliable
-heading information and are NaN. Straight running is also NaN: frames with
-`|ω|` below a small numerical floor, or `R > 100 m` (`MAX_TURN_RADIUS_XY_M`),
-are treated as non-turns. Radii found at the very edges of a run (where the
-smoothing window is clipped rather than full) are discarded to avoid clipped-window artifacts. `min_turn_radius_xy_m` is the tightest genuine turn in the
-window; `max_turn_radius_xy_m` is the widest. If an event window contains no
-valid turning frames (e.g. a walking/jogging action, or straight-line sprint),
-both are NaN. The per-frame series is never forward-filled.
+#### 1. Independent Residual Noise (Default: `joint=False`)
+Each feature has independent observational variance:
+$$\sigma[k] \sim \text{HalfNormal}(1.0), \quad k = 1, \dots, K$$
+$$y_{\text{obs}}[i, k] \sim \text{Normal}(\mu_{k, i},\, \sigma_k)$$
 
-**Course turn speed derivation.** Both turning metrics share one smoothing
-pass: per valid step, x and y positions are recorded, smoothed with the
-centered 5-frame NaN-aware moving average, and per interior frame `v` and
-heading `θ` come from the smoothed positions, `ω` from the unwrapped heading
-differences (frames at the very edges of a run, where the smoothing window is
-clipped, are discarded). The turning radius above gates on `v >= 4.17 m/s`;
-**course turn speed does not gate on speed** — it is the absolute value of
-`ω` in degrees/s, computed at all speeds, on the grounds that a stationary
-player receiving a pass and turning into a run is a genuine turning effort.
-Frames are NaN only where the heading is unreliable (`v < 0.3 m/s`), where
-`|ω| > 900°/s` (interpolation-kink artifact), or in runs too short to
-difference twice. Straight running legitimately reads 0.0, not NaN. Like the
-acceleration and radius series it is never forward-filled.
+#### 2. Multivariate Likelihood with Covariance (Optional: `joint=True`)
+Models correlated residuals across kinematic features using an LKJ prior over the Cholesky decomposition of the correlation matrix:
+$$\mathbf{L}_{\Omega} \sim \text{LKJCholeskyCov}(K, \eta = 2.0, \text{sd\_dist} = \text{HalfNormal}(1.0))$$
+$$\mathbf{y}_{\text{obs}}[i, :] \sim \text{MvNormal}(\boldsymbol{\mu}_i,\, \text{chol} = \mathbf{L}_{\Omega})$$
 
-Note that because the *extrapolated* tracking feed fills undetected frames
-with interpolated positions, accelerations and turning metrics are smooth
-estimates rather than direct measurements; tight turns in particular will
-tend to come out wider than reality.
+---
 
-The per-player frame-indexed series are cached in a single consolidated
-Parquet (`.cache/workload/{match_id}_workload.parquet`, one row per
-player-frame) and exposed for O(1) lookup:
+## 6. Summary Table of Model Parameters
 
-```python
-from tracking_workload import (
-    get_cum_distance,
-    get_cum_speed_zone_minutes,
-    get_peak_accel_decel,
-    get_peak_speed_mps,
-    get_turn_radius_xy_m,
-    get_turn_speed_deg_s,
-    get_or_build_workload_tables,
-)
+| Parameter | PyMC Name | Mathematical Symbol | Shape / Dims | Prior Distribution | Role & Interpretation |
+|---|---|---|---|---|---|
+| Match Baseline Mean | `mu_match` | $\mu_m$ | `(match,)` | $\text{Normal}(0, 1)$ | Expected kickoff baseline fatigue in match $m$. |
+| Match Baseline Std | `sigma_match` | $\sigma_m$ | `(match,)` | $\text{HalfNormal}(1)$ | Inter-player baseline spread in match $m$. |
+| Match Fatigue Slope Mean | `nu_match` | $\nu_m$ | `(match,)` | $\text{Normal}(0, 0.5)$ | Expected fatigue accumulation rate in match $m$. |
+| Match Fatigue Slope Std | `tau_match` | $\tau_m$ | `(match,)` | $\text{HalfNormal}(0.5)$ | Inter-player fatigue rate spread in match $m$. |
+| Player Baseline Intercept | `alpha_p` | $\alpha_p$ | `(player,)` | $\text{Normal}(\mu_{m[p]}, \sigma_{m[p]})$ | Player-specific kickoff fatigue capacity. |
+| Player Fatigue Slope | `beta_p` | $\beta_p$ | `(player,)` | $\text{Normal}(\nu_{m[p]}, \tau_{m[p]})$ | Player-specific fatigue rate per 10 km workload. |
+| Latent Fatigue State | `f_latent` | $f_i$ | `(event,)` | Deterministic | Player fatigue level at normalized progress $t_i$. |
+| Duration Effect | `gamma_dur` | $\gamma_{\text{dur}}$ | `(feature,)` | $\text{Normal}(0, 1)$ | Feature sensitivity to event duration. |
+| Subtype Effect | `gamma_subtype` | $\gamma_{\text{sub}}$ | `(feature, subtype)` | $\text{Normal}(0, 1)$ | Feature adjustments for event tactical subtype. |
+| Feature Intercept | `lam` | $\lambda_k$ | `(feature,)` | $\text{Normal}(0, 1)$ | Baseline feature value at zero fatigue/covariates. |
+| Free Factor Loadings | `phi_free` | $\phi_{\text{free}}$ | `(feature - 1,)` | $\text{Normal}(0, 1)$ | Feature loading onto latent fatigue axis. |
+| Factor Loading Vector | `phi` | $\phi_k$ | `(feature,)` | Deterministic (with $\phi_{\text{anchor}} \equiv -1.0$) | Complete factor loading vector. |
+| Residual Noise Std | `sigma` | $\sigma_k$ | `(feature,)` | $\text{HalfNormal}(1)$ | Observational noise per feature (univariate). |
+| Cholesky Covariance | `chol_corr` | $\mathbf{L}_{\Omega}$ | `(feature, feature)` | $\text{LKJCholeskyCov}(\eta=2.0)$ | Residual covariance structure (`joint=True`). |
+| Observed Features | `y_obs` | $\mathbf{y}_i$ | `(event, feature)` | Observed Data | Standardized kinematic metrics. |
 
-root_dir = "."
-tables = get_or_build_workload_tables("1996435", root_dir)
-dist, zones, accel, speed = tables["distance"], tables["zones"], tables["accel"], tables["speed"]
-turn = tables["turn_radius_xy"]
-turn_speed = tables["turn_speed_deg_s"]
+---
 
-get_cum_distance(dist, player_id, frame)
-# -> cumulative metres at that 10 fps tracking frame
+## 7. Inference Engine & Toolchain Fallbacks
 
-get_cum_speed_zone_minutes(zones, player_id, frame)
-# -> {"jog": ..., "run": ..., "hsr": ..., "sprint": ...} minutes at that frame
+Inference is executed via `run_inference()` using Hamiltonian Monte Carlo / No-U-Turn Sampler (NUTS):
 
-get_peak_accel_decel(accel, player_id, start_frame, end_frame)
-# -> (peak_accel_mps2, peak_decel_mps2) over the window, decel as positive magnitude
+1. **Toolchain Optimization (`nutpie` vs. PyMC Legacy NUTS):**
+   - The engine checks if the native C compiler can compile PyTensor expressions (`_c_linker_usable()`).
+   - If available and `nutpie` is present, it uses the high-performance Rust-based `nutpie` sampler.
+   - On macOS Intel environments where Conda toolchains clash with Apple's system linker, it automatically sets `PYTENSOR_FLAGS="cxx=/usr/bin/clang++"` or gracefully drops back to pure-Python PyTensor evaluation (`pytensor.config.linker = "py"`).
+2. **Dimension Reconstruction:**
+   - Standard PyMC auto-conversion to ArviZ can misinterpret high-dimensional event tensors. The module manually reconstructs the xarray `InferenceData` with verified coordinates (`chain`, `draw`, `event`, `player`, `feature`, `match`).
+3. **Artifact Persistence:**
+   - Full traces are saved as NetCDF files to `model_data/fatigue_trace.nc` (or `fatigue_trace_joint.nc`).
 
-get_peak_speed_mps(speed, player_id, start_frame, end_frame)
-# -> peak_speed_mps over the window (m/s); NaN when no valid frames
+---
 
-get_turn_radius_xy_m(turn, player_id, start_frame, end_frame)
-# -> (min_turn_radius_xy_m, max_turn_radius_xy_m) over the window; NaN pair when no valid turn
+## 8. Out-of-Sample Holdout Inference & Projection
 
-get_turn_speed_deg_s(turn_speed, player_id, start_frame, end_frame)
-# -> (course_turn_speed_mean_deg_s, course_turn_speed_max_deg_s) over the window
-```
+To evaluate model generalizability and quantify the informational value of single kinematic observations, the pipeline uses a leave-one-out event validation strategy (`_compute_holdout_fatigue_factor()`):
 
-The dense acceleration, smoothed-speed, turning-radius and course-turn-speed
-arrays are indexed by frame and NaN where undefined (e.g. pre-kickoff,
-halftime, or artifact/off-support frames), so windowed lookups use NaN-aware
-reductions. Distance and
-zone-minute arrays are forward-filled and start at 0.0 before a player's
-first detection (substitute baseline). A cached workload file missing
-required columns (e.g. an older format) is recomputed and overwritten
-automatically.
+1. **Held-out Event Isolation:** A single random event row is held out prior to model compilation.
+2. **Baseline Prior Predictive ($f_{\text{baseline}}$):**
+   A generic player's expected fatigue at the held-out event's timestamp $t$ is drawn using match-level hyperpriors:
+   $$f_{\text{baseline}} = \alpha_{\text{base}} + \beta_{\text{base}} \cdot t, \quad \alpha_{\text{base}} \sim \text{Normal}(\bar{\mu}_m, \bar{\sigma}_m), \; \beta_{\text{base}} \sim \text{Normal}(\bar{\nu}_m, \bar{\tau}_m)$$
+3. **Likelihood-Weighted Factor Projection:**
+   The observed kinematics $y_{\text{obs}}$ are projected onto the posterior fatigue vector using the posterior loadings $\phi$ and intercepts $\lambda$:
+   $$\Delta f_{\text{event}} = \frac{\sum_{k=1}^K \phi_k \cdot (z_k - \lambda_k)}{\sum_{k=1}^K \phi_k^2}$$
+   $$f_{\text{event}} = f_{\text{baseline}} + \Delta f_{\text{event}}$$
+   This represents the posterior least-squares update of fatigue given the observed kinematic evidence.
 
-## Related data
+---
 
-The rest of the open dataset — broadcast tracking, dynamic events, phases of
-play and season aggregates for 20 A-League matches — lives at
-[github.com/SkillCorner/opendata](https://github.com/SkillCorner/opendata),
-along with tutorials.
+## 9. Visualisation & Interpretability
 
-## Licence and credit
+The script outputs `fatigue_shift_holdout.png` via `plot_fatigue_shift()`, containing three synchronized panels:
 
-MIT, matching the opendata repository.
+1. **Panel 1 — Fatigue Distribution Shift (KDE):**
+   Compares the density of $f_{\text{baseline}}$ (neutral) against $f_{\text{event}}$ (colored by shift direction), displaying the median shift and percentage change.
+2. **Panel 2 — Feature $z$-Scores & Factor Loadings $\phi$:**
+   Bar plots of the observed $z$-score alongside posterior factor loading estimates $\phi_k \pm 1\sigma$.
+3. **Panel 3 — Per-Feature Fatigue Contribution ($\phi \times z$):**
+   Visualizes the signed product $\phi_{\text{mean}} \times z$, identifying exactly which kinematic variables argued for increased fatigue versus freshness, accompanied by parameter uncertainty error bars ($\phi_{\text{std}} \times |z|$).
 
-If you use this data we kindly ask that you credit SkillCorner, and we would
-love to hear what you build — tell us on [X/Twitter](https://twitter.com/skillcorner).
+For an exhaustive narrative walkthrough of the holdout visualization panels, see [`plot_explination.md`](plot_explination.md).
