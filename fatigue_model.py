@@ -6,10 +6,27 @@ Hierarchical Bayesian model for the fatigue-prediction pipeline:
 hierarchical Bayesian model with partial pooling event → player → match
 and a latent per-player fatigue trajectory.
 
-Modelled responses (``y``) are the 12 per-event pose biomechanical metrics
-(25 fps body-pose data). Cumulative distance (``cum_total_distance_m``)
-is the time/effort axis of the latent fatigue trajectory, not a modelled
-response.
+Modelled responses (``y``) are selected with ``--train_mode`` (default
+``full``) via ``TRAIN_MODES``:
+
+* ``pose``     — the 12 per-event pose biomechanical metrics
+  (25 fps body-pose data). This is the canonical set previously found to
+  converge on the current 2-match data.
+* ``tracking`` — 8 tracking-derived mean+max/min features
+  (10 fps tracking data: speed, accel, turn radius, turn speed). New and
+  unproven — the anchor experiment found no anchor that clears R-hat 1.01
+  at 200/200/4 chains, so tracking mode should be treated as exploratory.
+* ``full``     — default: tracking + pose (20 features). New and unproven.
+
+Cumulative distance (``cum_total_distance_m``) is the time/effort axis of the
+latent fatigue trajectory, not a modelled response. Per-mode anchors: pose/full
+anchor ``midhip_speed_mean`` (φ = −1.0); tracking anchors ``speed_mean_mps``
+(φ = −1.0, provisional). Pass ``feature_cols`` / ``anchor_feature`` /
+``anchor_value`` to override the mode defaults; ``anchor_feature=""`` runs
+unanchored (all φ loadings free — only useful for diagnostics).
+Outputs are namespaced per mode (``fatigue_trace_pose.nc``,
+``fatigue_trace_tracking.nc``, ``fatigue_convergence_<mode>.png``,
+``fatigue_shift_holdout_<mode>.png``; ``full`` keeps the unsuffixed names).
 
 The speed-zone minute columns (jog <= 14 / run 15-19 / HSR 20-24 /
 sprint >= 25 km/h, end-exclusive, 10 fps tracking data) remain in the
@@ -56,12 +73,29 @@ _ROOT = os.path.dirname(os.path.abspath(__file__))
 # Helpers
 # ---------------------------------------------------------------------------
 
-def pd_factorize(s: pl.Series | np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    """Tiny factorize helper (keeps this module free of a hard pandas dep)."""
-    import pandas as pd  # local import
+def _factorize_series(s: pl.Series) -> Tuple[np.ndarray, List[str]]:
+    """Factorize a Polars Series into integer codes + ordered unique values.
 
-    codes, uniques = pd.factorize(pd.Series(s))
-    return codes.astype(np.int64), np.asarray(uniques)
+    Codes are assigned in order of first appearance (like ``pandas.factorize``
+    with the default ordering). Pure Polars/numpy — no pandas dependency.
+    """
+    uniques = s.unique(maintain_order=True)
+    unique_list = uniques.to_list()
+    code_of = {v: i for i, v in enumerate(unique_list)}
+    codes = np.array([code_of[v] for v in s.to_list()], dtype=np.int64)
+    return codes, unique_list
+
+
+def _valid_rows_mask(df: pl.DataFrame, cols: List[str]) -> pl.Expr:
+    """Boolean expression: True for rows where every column in ``cols`` is non-null (and, for
+    float columns, non-NaN — Polars ``drop_nulls`` does NOT catch NaN floats)."""
+    exprs: List[pl.Expr] = []
+    for c in cols:
+        if df.schema[c].is_float():
+            exprs.append(pl.col(c).is_null() | pl.col(c).is_nan())
+        else:
+            exprs.append(pl.col(c).is_null())
+    return ~pl.any_horizontal(exprs)
 
 
 # ---------------------------------------------------------------------------
@@ -73,29 +107,31 @@ def _to_model_inputs(
     feature_cols: List[str],
 ) -> Dict[str, Any]:
     """Convert a Polars feature frame into arrays for the PyMC model."""
-    pdf = df.to_pandas()
-    # Drop rows with any missing values (Polars drop_nulls does not catch NaN floats;
-    # PyMC cannot model NaN observations cleanly under partial pooling).
     keep_cols = feature_cols + ["event_subtype", "match_id", "player_id", "duration_s"]
-    has_distance = "cum_total_distance_m" in pdf.columns
+    has_distance = "cum_total_distance_m" in df.columns
     if has_distance:
         keep_cols.append("cum_total_distance_m")
-    pdf = pdf.dropna(subset=keep_cols).reset_index(drop=True)
+    # Drop rows with any missing/NaN values (Polars drop_nulls does not catch
+    # NaN floats; PyMC cannot model NaN observations cleanly under partial pooling).
+    pdf = df.select(keep_cols).filter(_valid_rows_mask(df, keep_cols))
 
     # Encode categorical covariates.
-    subtype_codes, subtype_uniques = pd_factorize(pdf["event_subtype"].astype(str))
+    subtype_codes, subtype_uniques = _factorize_series(pdf["event_subtype"])
 
     # Map match_id & player_id to integer indices for partial pooling.
     # match_idx / player_idx are PER-EVENT (one code per event row).
-    match_codes, match_uniques = pd_factorize(pdf["match_id"].astype(str))
-    player_codes, player_uniques = pd_factorize(pdf["player_id"].astype(str))
+    match_codes, match_uniques = _factorize_series(pdf["match_id"])
+    player_codes, player_uniques = _factorize_series(pdf["player_id"])
 
     # Per-player match assignment (aligned to player_uniques order), used as the
     # match-level prior mean for the player-level intercept/slope.
-    pdf_s = pdf.copy()
-    pdf_s["player_id"] = pdf_s["player_id"].astype(str)
-    pdf_s["match_id"] = pdf_s["match_id"].astype(str)
-    player_to_match = pdf_s.drop_duplicates("player_id").set_index("player_id")["match_id"]
+    uniques_df = (
+        pdf.select(["player_id", "match_id"])
+        .unique(subset=["player_id"], keep="first", maintain_order=True)
+    )
+    player_to_match = dict(
+        zip(uniques_df["player_id"].to_list(), uniques_df["match_id"].to_list())
+    )
     match_code_of = {m: i for i, m in enumerate(match_uniques)}
     player_match_idx = np.array(
         [match_code_of[player_to_match[p]] for p in player_uniques], dtype=np.int64
@@ -104,7 +140,7 @@ def _to_model_inputs(
     # Standardize features (z-score) so all metrics have mean 0, variance 1.
     # This aligns feature scales with standard Normal(0, 1) and HalfNormal(1) priors
     # and prevents numerical overflow in HMC gradients.
-    y_raw = pdf[feature_cols].to_numpy(dtype=np.float64)
+    y_raw = pdf.select(feature_cols).to_numpy().astype(np.float64)
     y_mean = np.nanmean(y_raw, axis=0)
     y_std = np.nanstd(y_raw, axis=0)
     y_std[y_std == 0] = 1.0
@@ -112,12 +148,12 @@ def _to_model_inputs(
 
     # Match progress normalized to [0, 1] via cumulative distance / 10 km.
     if has_distance:
-        progress = pdf["cum_total_distance_m"].to_numpy(dtype=np.float64) / 10000.0
+        progress = pdf["cum_total_distance_m"].to_numpy().astype(np.float64) / 10000.0
     else:
         progress = np.arange(len(pdf), dtype=np.float64) / max(len(pdf), 1)
 
     # Standardize duration
-    dur_raw = pdf["duration_s"].to_numpy(dtype=np.float64)
+    dur_raw = pdf["duration_s"].to_numpy().astype(np.float64)
     dur_std = float(np.std(dur_raw)) if float(np.std(dur_raw)) > 0 else 1.0
     duration = (dur_raw - float(np.mean(dur_raw))) / dur_std
 
@@ -401,9 +437,17 @@ def run_inference(
 # ---------------------------------------------------------------------------
 
 # The 12 per-event pose biomechanical metrics (25 fps body-pose data) --
-# the only response set that converges on the current 2-match data.
-# Cumulative distance (cum_total_distance_m, tracking-derived) serves as
-# the fatigue time axis (progress), not a response.
+# the response set previously found to converge on the current 2-match data
+# (the canonical "pose" mode). Cumulative distance (cum_total_distance_m,
+# tracking-derived) serves as the fatigue time axis (progress), not a response.
+#
+# Three train modes are supported via TRAIN_MODES below:
+#   * pose     — 12 pose biomechanical metrics, anchor midhip_speed_mean = -1.0
+#   * tracking — 8 tracking mean+max/min metrics (speed, accel, turn radius,
+#                turn speed), anchor speed_mean_mps = -1.0 (provisional;
+#                anchor_experiment.py did not find a converged anchor at
+#                200/200/4 chains on this dataset)
+#   * full     — tracking + pose (20 features), anchor midhip_speed_mean = -1.0
 #
 # The speed-zone minute columns (jog <= 14 / run 15-19 / HSR 20-24 /
 # sprint >= 25 km/h, end-exclusive) remain in the feature table
@@ -430,16 +474,45 @@ DEFAULT_FEATURE_COLS: List[str] = [
     "midhip_speed_max",
 ]
 
+# The 8 tracking-derived per-event mean+max/min features (10 fps tracking data).
+TRACKING_FEATURE_COLS: List[str] = [
+    "speed_mean_mps",
+    "speed_max_mps",
+    "accel_mean_mps2",
+    "accel_max_mps2",
+    "turn_radius_mean_m",
+    "turn_radius_min_m",
+    "turn_speed_mean_deg_s",
+    "turn_speed_max_deg_s",
+]
+
+# The 12 per-event pose biomechanical metrics (25 fps body-pose data).
+POSE_FEATURE_COLS: List[str] = DEFAULT_FEATURE_COLS  # alias
+
+# Combined: tracking + pose (20 features).
+FULL_FEATURE_COLS: List[str] = TRACKING_FEATURE_COLS + POSE_FEATURE_COLS
+
+# Mode -> (feature_cols, anchor_feature, anchor_value).
+# None anchor means "use the mode default from TRAIN_MODES".
+# To run unanchored, pass anchor_feature="" (falsy — the existing
+# `if anchor_feature and anchor_feature in feature_cols` guard skips anchoring).
+TRAIN_MODES: Dict[str, Tuple[List[str], Optional[str], float]] = {
+    "pose":     (POSE_FEATURE_COLS,     "midhip_speed_mean", -1.0),
+    "tracking": (TRACKING_FEATURE_COLS, "speed_mean_mps",    -1.0),
+    "full":     (FULL_FEATURE_COLS,     "midhip_speed_mean", -1.0),
+}
+
 
 def run_fatigue_model(
-    feature_cols: List[str] = DEFAULT_FEATURE_COLS,
+    feature_cols: Optional[List[str]] = None,
+    train_mode: str = "full",
     draws: int = 500,
     tune: int = 500,
     chains: int = 4,
     target_accept: float = 0.9,
     joint: bool = False,
-    anchor_feature: Optional[str] = "midhip_speed_mean",
-    anchor_value: float = -1.0,
+    anchor_feature: Optional[str] = None,
+    anchor_value: Optional[float] = None,
     out_dir: Optional[str] = None,
     holdout_seed: Optional[int] = None,
     plot_path: Optional[str] = None,
@@ -450,14 +523,27 @@ def run_fatigue_model(
     Bayesian model, run NUTS, persist the InferenceData trace to NetCDF, and generate
     a fatigue-shift plot for the held-out event.
 
-    Modelled responses are ``feature_cols`` (default: the 12 pose
-    biomechanical metrics, ``DEFAULT_FEATURE_COLS``); the fatigue time
-    axis is cumulative distance (``cum_total_distance_m``).
+    Modelled responses are determined by ``train_mode`` (default: ``full``),
+    which maps to a feature set and anchor via ``TRAIN_MODES``. Explicit
+    ``feature_cols`` / ``anchor_feature`` / ``anchor_value`` arguments override
+    the mode defaults; pass ``anchor_feature=""`` to run unanchored.
+
+    The fatigue time axis is cumulative distance (``cum_total_distance_m``).
 
     Args:
+        train_mode: Feature-set mode — ``"pose"`` (12 pose features),
+            ``"tracking"`` (8 tracking features), or ``"full"`` (20 features).
+            Default: ``"full"``.
+        anchor_feature: Feature to anchor for sign/scale identification.
+            None -> use the mode default from TRAIN_MODES. Empty string ""
+            -> unanchored (all phi loadings free). Explicit value overrides
+            the mode default.
+        anchor_value: Value to fix the anchored loading at. None -> use the
+            mode default from TRAIN_MODES.
         holdout_seed: Random seed for reproducible holdout selection (None = random).
         plot_path: Output path for the fatigue-shift PNG.  Defaults to
-            ``fatigue_shift_holdout.png`` in the current working directory.
+            ``fatigue_shift_holdout{mode_suffix}.png`` in the current working
+            directory (no suffix for full mode).
         holdout_minute_start: Earliest match minute (inclusive) the holdout event
             may occur at. If only this is set, minute must be >= start.
         holdout_minute_end: Latest match minute (inclusive) the holdout event
@@ -469,6 +555,24 @@ def run_fatigue_model(
         import arviz as az
     except ImportError as exc:
         raise ImportError("arviz is required to save the trace.") from exc
+
+    # ---- Resolve train mode ----
+    if train_mode not in TRAIN_MODES:
+        raise ValueError(
+            f"Unknown train_mode {train_mode!r}; choose from {list(TRAIN_MODES.keys())}"
+        )
+    mode_cols, mode_anchor, mode_anchor_val = TRAIN_MODES[train_mode]
+
+    # Explicit args override mode defaults.
+    if feature_cols is None:
+        feature_cols = mode_cols
+    if anchor_feature is None:
+        anchor_feature = mode_anchor
+    if anchor_value is None:
+        anchor_value = mode_anchor_val
+
+    print(f"[*] Train mode: {train_mode}  ({len(feature_cols)} response features)")
+    print(f"[*] Anchor: {anchor_feature} = {anchor_value}")
 
     out_dir = out_dir or os.path.join(_ROOT, "model_data")
     os.makedirs(out_dir, exist_ok=True)
@@ -489,12 +593,13 @@ def run_fatigue_model(
     df = pl.concat(frames)
     print(f"[*] Loaded {len(df):,} combined feature rows across {df['match_id'].n_unique()} matches.")
 
-    # Drop rows with missing feature values (PyMC cannot handle NaN observations).
+    # Drop rows with missing/NaN feature values (PyMC cannot handle NaN observations).
+    # Note: Polars drop_nulls does not catch NaN floats — use a NaN-aware mask.
     before = len(df)
-    df = df.drop_nulls(subset=feature_cols)
+    df = df.filter(_valid_rows_mask(df, feature_cols))
     after = len(df)
     if after < before:
-        print(f"[!] Dropped {before - after} rows with missing feature values ({after} remain).")
+        print(f"[!] Dropped {before - after} rows with missing/NaN feature values ({after} remain).")
 
     # Add a stable row id so we can exclude the holdout row from training
     # irrespective of which (possibly filtered) frame it was drawn from.
@@ -552,7 +657,9 @@ def run_fatigue_model(
     # ------------------------------------------------------------------ #
     model_inputs = _to_model_inputs(train_df, feature_cols)
 
-    trace_path = os.path.join(out_dir, f"fatigue_trace{'_joint' if joint else ''}.nc")
+    mode_suffix = f"_{train_mode}" if train_mode != "full" else ""
+    joint_suffix = "_joint" if joint else ""
+    trace_path = os.path.join(out_dir, f"fatigue_trace{mode_suffix}{joint_suffix}.nc")
 
     # ------------------------------------------------------------------ #
     # 3b. Build model on training data & run NUTS                        #
@@ -585,7 +692,7 @@ def run_fatigue_model(
         for name, var in trace.data_vars.items():
           print(f"{name:20s} dims={var.dims}  shape={var.shape}")
         az.plot_trace(trace, var_names=["f_latent"], coords={"event": slice(0, 39)}) #, compact=True)
-        conv_path = os.path.join(out_dir, "fatigue_convergence.png")
+        conv_path = os.path.join(out_dir, f"fatigue_convergence{mode_suffix}.png")
         plt.savefig(conv_path, dpi=150, bbox_inches="tight")
         plt.close()
         print(f"[✓] Convergence plot saved -> {conv_path}")
@@ -606,8 +713,8 @@ def run_fatigue_model(
     # ------------------------------------------------------------------ #
     # 4. Fatigue-shift plot for the held-out event                       #
     # ------------------------------------------------------------------ #
-    out_png = plot_path or os.path.join(os.getcwd(), "fatigue_shift_holdout.png")
-    plot_fatigue_shift(holdout_row, model_inputs, trace, feature_cols, out_png)
+    out_png = plot_path or os.path.join(os.getcwd(), f"fatigue_shift_holdout{mode_suffix}.png")
+    plot_fatigue_shift(holdout_row, model_inputs, trace, feature_cols, out_png, train_mode, joint)
 
     return trace_path
 
@@ -621,7 +728,8 @@ def _compute_holdout_fatigue_factor(
     model_inputs: Dict[str, Any],
     trace,
     feature_cols: List[str],
-    anchor_feature: str = "midhip_speed_mean",
+    train_mode: str = "full",
+    joint: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Return (baseline_f, event_f) posterior samples for the held-out event.
 
@@ -659,15 +767,30 @@ def _compute_holdout_fatigue_factor(
     # We draw from the global hyperprior: Normal(mu=0, sigma=1) for alpha,
     # Normal(mu=0, sigma=0.5) for beta.  If a previously fitted trace exists
     # under model_data/, use its posterior means as empirical-hyperprior
-    # location/scale instead of the fixed defaults.
+    # location/scale instead of the fixed defaults.  The trace search is
+    # mode-aware: closest match first (same mode + joint-ness), then full-mode
+    # traces, then same-mode other joint-ness, then remaining mode suffixes.
     S = alpha_p.shape[0]
     rng = np.random.default_rng(42)
 
     baseline_mu, baseline_sigma = 0.0, 1.0
     baseline_nu,  baseline_tau  = 0.0, 0.5
 
+    joint_suffix = "_joint" if joint else ""
+    mode_suffix = f"_{train_mode}" if train_mode != "full" else ""
+    full_pool = ["_joint", ""] if joint else ["", "_joint"]
+    same_mode_other_joint = f"{mode_suffix}{'_joint' if not joint else ''}"
+    remaining = [s for s in ("_pose", "_pose_joint",
+                             "_tracking", "_tracking_joint",
+                             "", "_joint")]
+    candidates, seen = [], set()
+    for s in [f"{mode_suffix}{joint_suffix}", *full_pool, same_mode_other_joint, *remaining]:
+        if s not in seen:
+            seen.add(s)
+            candidates.append(s)
+
     emperical_data = None
-    for suffix in ("", "_joint"):
+    for suffix in candidates:
         candidate = os.path.join(_ROOT, "model_data", f"fatigue_trace{suffix}.nc")
         if os.path.exists(candidate):
             try:
@@ -745,7 +868,8 @@ def plot_fatigue_shift(
     trace,
     feature_cols: List[str],
     out_path: str,
-    anchor_feature: str = "midhip_speed_mean",
+    train_mode: str = "full",
+    joint: bool = False,
 ) -> None:
     """Generate and save the fatigue-shift plot for the held-out event.
 
@@ -766,7 +890,7 @@ def plot_fatigue_shift(
     from scipy.stats import gaussian_kde
 
     baseline_f, event_f = _compute_holdout_fatigue_factor(
-        holdout_row, model_inputs, trace, feature_cols, anchor_feature
+        holdout_row, model_inputs, trace, feature_cols, train_mode, joint
     )
 
     # ---- Collect metadata for the title ----
@@ -1056,17 +1180,26 @@ def main() -> None:
         default=4,
         help="Number of chains.",
     )
+    parser.add_argument(
+        "--train_mode",
+        type=str,
+        default="full",
+        choices=list(TRAIN_MODES.keys()),
+        help="Feature set mode: 'pose' (12 pose features only), "
+             "'tracking' (8 tracking mean+max features only), "
+             "or 'full' (tracking + pose, 20 total). Default: full.",
+    )
     args = parser.parse_args()
 
     try:
         run_fatigue_model(
+            train_mode=args.train_mode,
             draws=args.draws,
             tune=args.tune,
             chains=args.chains,
             holdout_seed=args.holdout_seed,
             holdout_minute_start=args.holdout_minute_start,
             holdout_minute_end=args.holdout_minute_end,
-            plot_path=os.path.join(os.getcwd(), "fatigue_shift_holdout.png"),
         )
     except ImportError as exc:
         print(f"[!] Skipping model training (missing dependency): {exc}")

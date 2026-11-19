@@ -80,6 +80,8 @@ from tracking_workload import (  # noqa: E402
 # The 2 match IDs in the dataset that have body pose data
 MATCH_IDS: Final[Tuple[str, str]] = ("1925299", "1996435")
 POSE_FPS: Final[float] = 25.0
+TRACKING_FPS: Final[float] = 10.0
+POSE_PER_TRACKING: Final[float] = POSE_FPS / TRACKING_FPS  # 2.5
 MAX_ERROR_CM: Final[float] = 20.0
 
 FEATURES_CACHE = os.path.join(_ROOT, ".cache", "features")
@@ -229,6 +231,72 @@ def _coverage_single(joint_trajectories: Dict[str, np.ndarray]) -> float:
     return float(np.mean(valid)) if n_frames > 0 else float("nan")
 
 
+def _tracking_mean_max(
+    lookup: Optional[Dict[int, np.ndarray]],
+    player_id: int,
+    start_frame: int,
+    end_frame: int,
+) -> Tuple[float, float]:
+    """nanmean and nanmax of a dense per-frame tracking array over an event window."""
+    if lookup is None:
+        return float("nan"), float("nan")
+    arr = lookup.get(player_id)
+    if arr is None:
+        return float("nan"), float("nan")
+    s = max(0, int(start_frame))
+    e = min(int(end_frame), len(arr) - 1)
+    if e < s:
+        return float("nan"), float("nan")
+    window = arr[s : e + 1]
+    if np.all(np.isnan(window)):
+        return float("nan"), float("nan")
+    return float(np.nanmean(window)), float(np.nanmax(window))
+
+
+def _tracking_mean_min(
+    lookup: Optional[Dict[int, np.ndarray]],
+    player_id: int,
+    start_frame: int,
+    end_frame: int,
+) -> Tuple[float, float]:
+    """nanmean and nanmin of a dense per-frame tracking array over an event window."""
+    if lookup is None:
+        return float("nan"), float("nan")
+    arr = lookup.get(player_id)
+    if arr is None:
+        return float("nan"), float("nan")
+    s = max(0, int(start_frame))
+    e = min(int(end_frame), len(arr) - 1)
+    if e < s:
+        return float("nan"), float("nan")
+    window = arr[s : e + 1]
+    if np.all(np.isnan(window)):
+        return float("nan"), float("nan")
+    return float(np.nanmean(window)), float(np.nanmin(window))
+
+
+def _tracking_abs_mean_max(
+    lookup: Optional[Dict[int, np.ndarray]],
+    player_id: int,
+    start_frame: int,
+    end_frame: int,
+) -> Tuple[float, float]:
+    """nanmean and nanmax of |values| from a dense per-frame tracking array."""
+    if lookup is None:
+        return float("nan"), float("nan")
+    arr = lookup.get(player_id)
+    if arr is None:
+        return float("nan"), float("nan")
+    s = max(0, int(start_frame))
+    e = min(int(end_frame), len(arr) - 1)
+    if e < s:
+        return float("nan"), float("nan")
+    window = np.abs(arr[s : e + 1])
+    if np.all(np.isnan(window)):
+        return float("nan"), float("nan")
+    return float(np.nanmean(window)), float(np.nanmax(window))
+
+
 def compute_player_features(
     joint_trajectories: Dict[str, np.ndarray],
 ) -> Dict[str, float]:
@@ -308,10 +376,18 @@ def extract_event_features(
     end_frame = int(row["frame_end"])
     num_frames = end_frame - start_frame + 1
 
+    # The events CSV lives on the 10 fps tracking timeline; the pose jsonl is
+    # 25 fps (pose_frame = 2.5 × tracking_frame, see LOAD_POSE_DATA_FPS_FIX.md).
+    # Convert the event window to pose-file indices so load_pose_data() reads
+    # the correct wall-clock window. A 0.5-frame rounding at odd tracking
+    # frames is ≤ 20 ms of pose time and negligible.
+    pose_start = int(round(start_frame * POSE_PER_TRACKING))
+    pose_num_frames = int(round(num_frames * POSE_PER_TRACKING))
+
     data = load_pose_data(
         jsonl_path,
-        start_frame=start_frame,
-        num_frames=num_frames,
+        start_frame=pose_start,
+        num_frames=pose_num_frames,
         player_id=pid,
         all_players=False,
         max_error_cm=MAX_ERROR_CM,
@@ -378,6 +454,20 @@ def extract_event_features(
         else (float("nan"), float("nan"))
     )
 
+    # -- Mean+max tracking aggregations (consistent with pose feature pattern) --
+    speed_mean_mps, speed_max_mps = _tracking_mean_max(
+        speed_lookup, pid, start_frame, end_frame,
+    )
+    accel_mean_mps2, accel_max_mps2 = _tracking_abs_mean_max(
+        accel_lookup, pid, start_frame, end_frame,
+    )
+    turn_radius_mean_m, turn_radius_min_m = _tracking_mean_min(
+        turn_radius_xy_lookup, pid, start_frame, end_frame,
+    )
+    turn_speed_mean_deg_s, turn_speed_max_deg_s = _tracking_mean_max(
+        turn_speed_deg_s_lookup, pid, start_frame, end_frame,
+    )
+
     return [{
         "match_id": match_id,
         "player_id": pid,
@@ -397,6 +487,14 @@ def extract_event_features(
         "max_turn_radius_xy_m": max_turn_radius_xy_m,
         "course_turn_speed_mean_deg_s": course_turn_speed_mean_deg_s,
         "course_turn_speed_max_deg_s": course_turn_speed_max_deg_s,
+        "speed_mean_mps": speed_mean_mps,
+        "speed_max_mps": speed_max_mps,
+        "accel_mean_mps2": accel_mean_mps2,
+        "accel_max_mps2": accel_max_mps2,
+        "turn_radius_mean_m": turn_radius_mean_m,
+        "turn_radius_min_m": turn_radius_min_m,
+        "turn_speed_mean_deg_s": turn_speed_mean_deg_s,
+        "turn_speed_max_deg_s": turn_speed_max_deg_s,
         "duration_s": duration_s,
         "event_subtype": event_subtype,
         "start_frame": start_frame,
