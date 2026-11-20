@@ -54,12 +54,12 @@ entering the likelihood, so the priors
 
 Per-event, **instantaneous** measurements around the event window. They
 *report the player's condition at that moment*; the condition is what the
-latent state is supposed to explain. In this project, 12 of them, all derived
+latent state is supposed to explain. In this project, 11 of them, all derived
 from the 25 fps body-pose data:
 
 | `feature_eng.py` output | what it measures |
 |---|---|
-| `stride_mean / _median / _max` | stride length (m) |
+| `stride_peak_separation_mean`, `stride_max` | peak step separation / raw maximum separation (m) |
 | `steps_total`, `cadence_spm` | step count / cadence |
 | `knee_left_mean`, `knee_right_mean`, `knee_flexion_range` | knee flexion angles |
 | `hip_orient_mean_abs` | pelvis orientation variability |
@@ -69,6 +69,15 @@ from the 25 fps body-pose data:
 Fatigue *causes* these to shift (slower, shorter strides, lower speed), so
 modelling them as outputs of the latent state is causally well-posed, and
 each event adds ~4–10 independent degrees of freedom to the joint likelihood.
+
+> **Note (stride refactor):** the pose set was reduced from 12 to 11 responses
+> when the frame-averaged `stride_mean` / `stride_median` pair was replaced by
+> `stride_peak_separation_mean`. All R-hat/WAIC tables below are pre-refactor
+> results (labelled "12 symptom"). The 11-response set was re-validated at
+> 1000 × 1000 / 4 chains: max R-hat **1.022** (pose) and **1.033** (full), 0–4
+> divergences — but at **500 × 500 it is only marginal** (1.10, and one of two
+> runs fell into a secondary mode at 1.53), so use 1000 draws for reporting.
+> See `plan_docs/STRIDE_REFACTOR.md` §8.5.
 
 ### Accumulation metrics
 
@@ -181,6 +190,7 @@ R̂ (split R-hat) is reported as max across dimensions.
 |---|---|---|---|
 | **12 symptom metrics only** (pose) | 100 (tune 100) | **1.01 – 1.05** | **✓ healthy** |
 | **12 symptom only, "Mode P"** (500 × 4, holdout seed 42) | 500 | **1.014** (worst: `gamma_subtype`) | **✓ healthy** |
+| 11 symptom only (after stride refactor, 1000 × 4) | 1000 | **1.022** | **✓ healthy** |
 | 12 symptom + all 4 zone minutes | 500 (tune 500) | 1.5 – 1.8 | ✗ not converged |
 | 12 symptom + 3 zone minutes (no jog) | 500 (tune 500) | 1.55 – 1.58 | ✗ not converged |
 | 12 symptom + 4 zones, *axis-orthogonalised* (zone − trend(zone ∥ progress)) | 500 (tune 500) | 1.55 – 1.81 | ✗ not converged |
@@ -328,7 +338,7 @@ Two *alternating* models, each clean in its own role:
 
 | Mode | `y` in `y` | Anchor | Meaning of latent `f(p, e)` | Meaning of `beta_p` | Status on current data |
 |---|---|---|---|---|---|
-| **P — pose-only** | 12 symptom metrics | `midhip_speed_mean → −1` | fatigue state as *symptom* (slower, shorter strides, etc.) | how fast player `p` degrades per 10 km | ✅ identified (R̂ 1.014) |
+| **P — pose-only** | 12 symptom metrics (11 after the stride refactor) | `midhip_speed_mean → −1` | fatigue state as *symptom* (slower, shorter strides, etc.) | how fast player `p` degrades per 10 km | ✅ identified (R̂ 1.014 pre-refactor; 1.022 at 1000 × 4 post-refactor) |
 | **T — tracking-only** | 4 zone minutes | `cum_min_sprint → +1` (via `anchor_value`) | effort/composition state as *realised workload* | how fast player `p` accumulates high-intensity minutes per 10 km | ❌ not identified (R̂ 1.59, §6) |
 
 The two models are comparable through **cross-model alignment** (not
@@ -374,12 +384,13 @@ accumulation is the *whole* response set** (Mode T, R̂ 1.53–1.59 at
 500×4): at 2 matches the zone block simply lacks between-player
 independent variance. The only configuration that has converged in
 *every* run, at both 100 and 500 draws, is **12 symptom (pose)
-responses only** (worst R̂ 1.014).
+responses only** (worst R̂ 1.014; pre-refactor count — the stride change
+makes the current pose set 11 responses).
 
 Concrete options, in order of evidence support:
 
-1. **Canonical model = 12 symptom (pose) responses**, distance as the
-   time axis — the verified design. Accumulation metrics (e.g.
+1. **Canonical model = pose symptom responses (12 pre-refactor, 11 after
+   the stride change)**, distance as the time axis — the verified design. Accumulation metrics (e.g.
    `cum_min_sprint`) may enter the fit only in the **known-input** slot
    (a `gamma_*` covariate, like `duration_s`, `gamma_dur`) if they need
    to inform the fit — that role is structurally sound (corollary 1 in

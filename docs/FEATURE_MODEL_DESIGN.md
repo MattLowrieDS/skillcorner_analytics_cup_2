@@ -18,7 +18,7 @@ The feature engineering pipeline transforms raw multi-gigabyte broadcast compute
 
 ## 2. Compiled Kinematic Features & Fatigue Rationale
 
-The pipeline extracts **12 core kinematic features** per event. Below is the physiological, biomechanical, and modeling rationale for each feature:
+The pipeline extracts **11 core kinematic features** per event. Below is the physiological, biomechanical, and modeling rationale for each feature:
 
 ### Locomotion Speed & Neuromuscular Output
 * **`midhip_speed_mean` (Mean Mid-Hip Horizontal Speed, m/s):**
@@ -28,16 +28,14 @@ The pipeline extracts **12 core kinematic features** per event. Below is the phy
   * *Computation:* Peak instantaneous horizontal velocity attained during the event window.
   * *Fatigue Rationale:* Reflects peak anaerobic neuromuscular capacity and fast-twitch motor unit recruitment. When players experience fatigue, their ability to reach top-end sprinting speed is impaired earlier and more severely than submaximal cruising speed.
 
-### Gait Geometry & Stride Mechanics
-* **`stride_mean` (Mean Stride Length, m):**
-  * *Computation:* Frame-by-frame Euclidean distance between left and right feet (`lAnkle` / `rAnkle`, with `lHeel` / `rHeel` fallback) in the horizontal plane during locomotion. Frames during high leg lifts (where foot $z$ exceeds knee level) are excluded to reject kicking motions.
-  * *Fatigue Rationale:* Stride length depends directly on hip extension power, hamstring elastic energy recoil, and propulsive ground reaction force at toe-off. As lower-limb muscular fatigue develops, athletes lose propulsive force, leading to a measurable shortening of stride length.
-* **`stride_median` (Median Stride Length, m):**
-  * *Computation:* Median foot-to-foot horizontal separation across valid frames in the event.
-  * *Fatigue Rationale:* Provides a robust measure of central gait geometry that is resilient against transient foot occlusions, tracking jitter, or brief deceleration steps at the start/end of a run.
-* **`stride_max` (Maximum Peak Stride Length, m):**
-  * *Computation:* Peak foot-to-foot separation observed during the event.
-  * *Fatigue Rationale:* Tests whether a player can achieve full mechanical extension during maximum effort. Loss of peak stride length indicates mechanical tightening and reduced hip/knee range of motion during terminal swing.
+### Gait Geometry & Step Mechanics
+* **`stride_peak_separation_mean` (Mean Peak Step Separation, m):**
+  * *Computation:* Frame-by-frame horizontal foot separation (`lAnkle` / `rAnkle`, with `lHeel` / `rHeel` fallback); frames where either foot $z$ exceeds knee level are excluded to reject kicks. The valid span is NaN-interpolated and Savitzky-Golay smoothed, and `scipy.signal.find_peaks` extracts separation peaks (prominence $\ge 0.07$ m, cadence-capped minimum spacing). Peaks where `midHip` speed is below $0.35\text{ m/s}$ are discarded. The feature is the mean smoothed separation at the surviving peaks — step length at maximum extension near touchdown.
+  * *Zero-peak fallback:* when no peak survives (typically very low pose coverage), the maximum of the smoothed separation span is used; if no smoothed span exists, the raw per-frame maximum is used. This keeps row coverage identical to the previous stride metric.
+  * *Fatigue Rationale:* Step length depends directly on hip extension power, hamstring elastic energy recoil, and propulsive ground reaction force at toe-off. As lower-limb muscular fatigue develops, athletes lose propulsive force, leading to a measurable shortening of peak step extension. Unlike a frame-average, this isolates the extension phase instead of mixing in the mid-swing passing phase.
+* **`stride_max` (Maximum Raw Foot Separation, m):**
+  * *Computation:* Maximum foot-to-foot horizontal separation across valid frames in the event (no smoothing or peak detection).
+  * *Fatigue Rationale:* Captures the single largest observed extension, testing whether a player can achieve full mechanical separation during maximum effort. Loss of raw peak separation indicates mechanical tightening and reduced hip/knee range of motion during terminal swing.
 
 ### Step Turnover & Cadence
 * **`steps_total` (Total Foot Strikes):**
@@ -85,9 +83,8 @@ In addition to kinematic features, `feature_eng.py` extracts contextual covariat
 |---|---|---|---|
 | `midhip_speed_mean` | Locomotion | $\text{m/s}$ | Neuromuscular power output; **Anchor feature** ($\phi \equiv -1.0$). |
 | `midhip_speed_max` | Locomotion | $\text{m/s}$ | Peak anaerobic capacity & fast-twitch recruitment. |
-| `stride_mean` | Gait Geometry | $\text{m}$ | Propulsive ground reaction force & hip extension drive. |
-| `stride_median` | Gait Geometry | $\text{m}$ | Robust central gait length metric. |
-| `stride_max` | Gait Geometry | $\text{m}$ | Full terminal swing phase extension capability. |
+| `stride_peak_separation_mean` | Gait Geometry | $\text{m}$ | Peak step extension: propulsive force & hip extension drive. |
+| `stride_max` | Gait Geometry | $\text{m}$ | Raw maximum extension capability (terminal swing). |
 | `steps_total` | Turnover | count | Step volume; detects gait compensation patterns. |
 | `cadence_spm` | Turnover | steps/min | Step turnover frequency; detects shuffling compensation. |
 | `knee_left_mean` | Joint Angles | degrees | Left leg quad/hamstring fatigue & swing phase drive. |
@@ -232,19 +229,18 @@ The PyMC model defines explicit named coordinates:
 Inputs are prepared via `_to_model_inputs()` from feature tables generated by [`feature_eng.py`](feature_eng.py):
 
 ### 1. Kinematic Features ($Y$)
-The default feature set comprises 12 pose and movement metrics:
-1. `stride_mean`: Mean stride length (m).
-2. `stride_median`: Median stride length (m).
-3. `stride_max`: Maximum peak stride length (m).
-4. `steps_total`: Total step count during the event.
-5. `cadence_spm`: Step frequency / cadence (steps per minute).
-6. `knee_left_mean`: Left knee flexion angle mean (degrees).
-7. `knee_right_mean`: Right knee flexion angle mean (degrees).
-8. `knee_flexion_range`: Range of knee flexion (degrees).
-9. `hip_orient_mean_abs`: Mean absolute hip rotation/orientation angle (degrees).
-10. `turning_mean_abs`: Mean absolute angular turning rate.
-11. `midhip_speed_mean`: Mean running speed computed from the mid-hip joint (m/s) — **The Anchor Feature**.
-12. `midhip_speed_max`: Maximum peak mid-hip running speed (m/s).
+The default feature set comprises 11 pose and movement metrics:
+1. `stride_peak_separation_mean`: Mean peak step separation (m).
+2. `stride_max`: Maximum raw foot separation (m).
+3. `steps_total`: Total step count during the event.
+4. `cadence_spm`: Step frequency / cadence (steps per minute).
+5. `knee_left_mean`: Left knee flexion angle mean (degrees).
+6. `knee_right_mean`: Right knee flexion angle mean (degrees).
+7. `knee_flexion_range`: Range of knee flexion (degrees).
+8. `hip_orient_mean_abs`: Mean absolute hip rotation/orientation angle (degrees).
+9. `turning_mean_abs`: Mean absolute angular turning rate.
+10. `midhip_speed_mean`: Mean running speed computed from the mid-hip joint (m/s) — **The Anchor Feature**.
+11. `midhip_speed_max`: Maximum peak mid-hip running speed (m/s).
 
 **Standardization ($z$-scoring):**
 $$y_{i, k} = \frac{y^{\text{raw}}_{i, k} - \bar{y}_k}{s_k}$$

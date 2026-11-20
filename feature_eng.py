@@ -55,10 +55,10 @@ from skillcorner_pose_viz.data_loading import (  # noqa: E402
     load_pose_data,
 )
 from skillcorner_pose_viz.metrics import (  # noqa: E402
+    StepMetrics,
     compute_hip_orientation,
     compute_knee_angles,
-    compute_num_steps,
-    compute_stride_length,
+    compute_step_metrics,
     compute_turning_velocity,
 )
 
@@ -96,20 +96,6 @@ def _nanmean(x: np.ndarray) -> float:
     if x.size == 0 or not np.any(~np.isnan(x)):
         return float("nan")
     return float(np.nanmean(x))
-
-
-def _nanmedian(x: np.ndarray) -> float:
-    x = np.asarray(x, dtype=np.float64)
-    if x.size == 0 or not np.any(~np.isnan(x)):
-        return float("nan")
-    return float(np.nanmedian(x))
-
-
-def _nanmax(x: np.ndarray) -> float:
-    x = np.asarray(x, dtype=np.float64)
-    if x.size == 0 or not np.any(~np.isnan(x)):
-        return float("nan")
-    return float(np.nanmax(x))
 
 
 def _midhip_speed_mps(joint_trajectories: Dict[str, np.ndarray]) -> Tuple[float, float]:
@@ -297,22 +283,34 @@ def _tracking_abs_mean_max(
     return float(np.nanmean(window)), float(np.nanmax(window))
 
 
+def _peak_step_mean(step: StepMetrics) -> float:
+    """Mean peak step separation, with the approved zero-peak fallbacks.
+
+    Falls back to the maximum of the smoothed foot-separation span when no
+    peak is detected, then to the raw per-frame maximum when no smoothed span
+    exists (keeps row coverage identical to the previous stride metric).
+    """
+    if not np.isnan(step.peak_separation_mean_m):
+        return step.peak_separation_mean_m
+    if not np.isnan(step.smoothed_separation_max_m):
+        return step.smoothed_separation_max_m
+    return step.foot_separation_max_m
+
+
 def compute_player_features(
     joint_trajectories: Dict[str, np.ndarray],
 ) -> Dict[str, float]:
     """Compute all biomechanical feature statistics for one player window."""
     feats: Dict[str, float] = {}
 
-    # Stride length (m)
-    stride = compute_stride_length(joint_trajectories)
-    feats["stride_mean"] = _nanmean(stride)
-    feats["stride_median"] = _nanmedian(stride)
-    feats["stride_max"] = _nanmax(stride)
+    # Peak step separation at maximum extension + raw per-frame extent (m)
+    step = compute_step_metrics(joint_trajectories)
+    feats["stride_peak_separation_mean"] = _peak_step_mean(step)
+    feats["stride_max"] = step.foot_separation_max_m
 
-    # Steps & cadence
-    total_steps, _step_frames, mean_spm = compute_num_steps(joint_trajectories)
-    feats["steps_total"] = float(total_steps)
-    feats["cadence_spm"] = float(mean_spm)
+    # Steps & cadence (same peak set as above)
+    feats["steps_total"] = float(step.steps_total)
+    feats["cadence_spm"] = float(step.cadence_spm)
 
     # Knee flexion angles (deg)
     knee = compute_knee_angles(joint_trajectories, angle_convention="flexion")

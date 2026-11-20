@@ -16,7 +16,7 @@ Modelled responses (``y``) are selected with ``--train_mode`` (default
   (10 fps tracking data: speed, accel, turn radius, turn speed). New and
   unproven — the anchor experiment found no anchor that clears R-hat 1.01
   at 200/200/4 chains, so tracking mode should be treated as exploratory.
-* ``full``     — default: tracking + pose (20 features). New and unproven.
+* ``full``     — default: tracking + pose (19 features). New and unproven.
 
 Cumulative distance (``cum_total_distance_m``) is the time/effort axis of the
 latent fatigue trajectory, not a modelled response. Per-mode anchors: pose/full
@@ -200,7 +200,7 @@ def build_fatigue_model(
 
         y[k] ~ Normal(lambda_k + phi_k * f + gamma_k * covariates, sigma_k)
 
-    ``y`` is the standardised response set (the 12 pose biomechanical
+    ``y`` is the standardised response set (the 11 pose biomechanical
     metrics, see DEFAULT_FEATURE_COLS).
     The fatigue time axis ``t`` is ``cum_total_distance_m`` / 10 km
     (tracking-derived) and is a coordinate of the latent trajectory, not
@@ -436,32 +436,31 @@ def run_inference(
 # CLI entry point
 # ---------------------------------------------------------------------------
 
-# The 12 per-event pose biomechanical metrics (25 fps body-pose data) --
+# The 11 per-event pose biomechanical metrics (25 fps body-pose data) --
 # the response set previously found to converge on the current 2-match data
 # (the canonical "pose" mode). Cumulative distance (cum_total_distance_m,
 # tracking-derived) serves as the fatigue time axis (progress), not a response.
 #
 # Three train modes are supported via TRAIN_MODES below:
-#   * pose     — 12 pose biomechanical metrics, anchor midhip_speed_mean = -1.0
+#   * pose     — 11 pose biomechanical metrics, anchor midhip_speed_mean = -1.0
 #   * tracking — 8 tracking mean+max/min metrics (speed, accel, turn radius,
 #                turn speed), anchor speed_mean_mps = -1.0 (provisional;
 #                anchor_experiment.py did not find a converged anchor at
 #                200/200/4 chains on this dataset)
-#   * full     — tracking + pose (20 features), anchor midhip_speed_mean = -1.0
+#   * full     — tracking + pose (19 features), anchor midhip_speed_mean = -1.0
 #
 # The speed-zone minute columns (jog <= 14 / run 15-19 / HSR 20-24 /
 # sprint >= 25 km/h, end-exclusive) remain in the feature table
 # (feature_eng.py / tracking_workload.py) but are NOT responses here:
 # with 517 events / 41 players / 2 matches every design that adds them to
 # y fails convergence (R-hat ~ 1.5-1.8 even at 500/500), including the
-# 12+4 "all zones", 12+3 (no jog), 12+sprint-alone, and the tracking-only
+# 11+4 "all zones", 11+3 (no jog), 11+sprint-alone, and the tracking-only
 # 4-zone variants (distance axis and match-minutes axis alike).  See
 # plan_docs/PROGRESS_VS_ACCUMULATION_METRICS.md for the evidence and the
 # recipe to admit them as known covariates (the one remaining sound role)
 # if ever desired.
 DEFAULT_FEATURE_COLS: List[str] = [
-    "stride_mean",
-    "stride_median",
+    "stride_peak_separation_mean",
     "stride_max",
     "steps_total",
     "cadence_spm",
@@ -486,10 +485,10 @@ TRACKING_FEATURE_COLS: List[str] = [
     "turn_speed_max_deg_s",
 ]
 
-# The 12 per-event pose biomechanical metrics (25 fps body-pose data).
+# The 11 per-event pose biomechanical metrics (25 fps body-pose data).
 POSE_FEATURE_COLS: List[str] = DEFAULT_FEATURE_COLS  # alias
 
-# Combined: tracking + pose (20 features).
+# Combined: tracking + pose (19 features).
 FULL_FEATURE_COLS: List[str] = TRACKING_FEATURE_COLS + POSE_FEATURE_COLS
 
 # Mode -> (feature_cols, anchor_feature, anchor_value).
@@ -531,8 +530,8 @@ def run_fatigue_model(
     The fatigue time axis is cumulative distance (``cum_total_distance_m``).
 
     Args:
-        train_mode: Feature-set mode — ``"pose"`` (12 pose features),
-            ``"tracking"`` (8 tracking features), or ``"full"`` (20 features).
+        train_mode: Feature-set mode — ``"pose"`` (11 pose features),
+            ``"tracking"`` (8 tracking features), or ``"full"`` (19 features).
             Default: ``"full"``.
         anchor_feature: Feature to anchor for sign/scale identification.
             None -> use the mode default from TRAIN_MODES. Empty string ""
@@ -1185,9 +1184,9 @@ def main() -> None:
         type=str,
         default="full",
         choices=list(TRAIN_MODES.keys()),
-        help="Feature set mode: 'pose' (12 pose features only), "
+        help="Feature set mode: 'pose' (11 pose features only), "
              "'tracking' (8 tracking mean+max features only), "
-             "or 'full' (tracking + pose, 20 total). Default: full.",
+             "or 'full' (tracking + pose, 19 total). Default: full.",
     )
     args = parser.parse_args()
 
