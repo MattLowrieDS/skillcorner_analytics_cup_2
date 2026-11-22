@@ -84,6 +84,7 @@ TRACKING_FPS: Final[float] = 10.0
 POSE_PER_TRACKING: Final[float] = POSE_FPS / TRACKING_FPS  # 2.5
 MAX_ERROR_CM: Final[float] = 20.0
 
+DATALOAD_CACHE = os.path.join(_ROOT, ".cache", "data")
 FEATURES_CACHE = os.path.join(_ROOT, ".cache", "features")
 
 
@@ -525,7 +526,7 @@ def build_features_for_match(
 
     team_map = load_player_team_map(root_dir, match_id)
 
-    offsets = get_line_offsets(jsonl_path, force_rebuild=force_rebuild_index)
+    offsets = get_line_offsets(jsonl_path, cache_dir=DATALOAD_CACHE, force_rebuild=force_rebuild_index)
 
     # Precompute workload lookups (cumulative distance, speed-zone minutes,
     # per-frame tangential acceleration, per-frame smoothed speed,
