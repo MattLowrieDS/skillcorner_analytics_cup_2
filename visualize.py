@@ -269,12 +269,24 @@ def plot_fatigue_shift(
     BG_PANEL      = "#161b22"
     BG_FIG        = "#0d1117"
 
-    fig = plt.figure(figsize=(20, 6), facecolor=BG_FIG)
-    gs  = gridspec.GridSpec(1, 3, figure=fig, wspace=0.38, width_ratios=[1.1, 1.3, 1.0])
+    fig = plt.figure(figsize=(24, 6), facecolor=BG_FIG)
 
-    ax_kde  = fig.add_subplot(gs[0])
-    ax_feat = fig.add_subplot(gs[1])
-    ax_cont = fig.add_subplot(gs[2])
+    # Panels 1 & 2 share a nested (left-hand) grid; panel 3 occupies the right
+    # column.  Splitting the layout into two levels lets us widen *only* the
+    # gap between panels 2 and 3, leaving the 1→2 gap unchanged.  This stops the
+    # right-hand secondary-axis label of panel 2 ("Factor Loading φ ...") from
+    # colliding with the left-hand y-axis label of panel 3 ("Factor: ...").
+    # The original column widths [1.1, 1.3, 1.0] are preserved: 1.1 + 1.3 = 2.4.
+    gs_outer = gridspec.GridSpec(
+        1, 2, figure=fig, wspace=0.35, width_ratios=[2.4, 1.0]
+    )
+    gs_left = gridspec.GridSpecFromSubplotSpec(
+        1, 2, subplot_spec=gs_outer[0], wspace=0.38, width_ratios=[1.1, 1.3]
+    )
+
+    ax_kde  = fig.add_subplot(gs_left[0])
+    ax_feat = fig.add_subplot(gs_left[1])
+    ax_cont = fig.add_subplot(gs_outer[1])
 
     def _style_ax(ax):
         ax.set_facecolor(BG_PANEL)
@@ -290,7 +302,10 @@ def plot_fatigue_shift(
 
     n_feat      = len(feature_cols)
     x_pos       = np.arange(n_feat)
-    short_labels = [_feature_display_label(c, "\n") for c in feature_cols]
+    # Keep each x-axis label on a single line: a space separator avoids the
+    # internal line breaks that made neighbouring labels collide.  The 45°
+    # rotation on the tick labels gives the longer single-line text room.
+    short_labels = [_feature_display_label(c, " ") for c in feature_cols]
 
     # ==================================================================
     # Panel 1: KDE — baseline vs event-adjusted fatigue
@@ -379,7 +394,7 @@ def plot_fatigue_shift(
     ax2.set_ylabel("Factor Loading φ (posterior mean ± 1σ)", fontsize=9)
 
     ax_feat.set_xticks(x_pos)
-    ax_feat.set_xticklabels(short_labels, fontsize=7, ha="center")
+    ax_feat.set_xticklabels(short_labels, fontsize=7, ha="right", rotation=45)
     ax_feat.set_xlabel("Feature", fontsize=10)
     ax_feat.set_ylabel("Standardised Feature Value (z)", fontsize=10)
     ax_feat.set_title("Feature z-scores & Factor Loadings φ", fontsize=10, pad=10)
