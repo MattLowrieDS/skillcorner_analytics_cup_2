@@ -12,7 +12,8 @@ The full set of Python packages required to run this codebase is declared in
 
 ### Required Packages
 
-> [!NOTE] The model was only tested using the Nutpie sampler. If installing on an Intel Mac, the local Python version must be between 3.12 and 3.14 to install the precompiled wheel for Nutpie, otherwise use the Conda install below.
+> [!NOTE]
+> The model was only tested using the Nutpie sampler. If installing on an Intel Mac, the local Python version must be between 3.12 and 3.14 to install the precompiled wheel for Nutpie, otherwise use the Conda install below.
 
 Using **pip**:
 
