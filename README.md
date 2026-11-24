@@ -148,3 +148,23 @@ Holdout can be constrained to a minute window, e.g.:
 ```bash
 python fatigue_model.py --train_mode full --holdout_minute_start 60 --holdout_minute_end 90
 ```
+
+---
+
+## `scripts/rosters.py`
+
+Prints a per-match roster table with player ids for matches `1925299` and `1996435`.
+It combines the OpenData match metadata (`*_match.json`) with off-ball-run events from the
+dynamic events CSV (`event_type_id == 1`, the same filter used by `feature_eng.py`).
+
+```bash
+python scripts/rosters.py
+```
+
+### Outputs
+
+Prints one table per match to stdout; nothing is written to disk. Columns:
+`player_id`, `player_name`, `position`, `team`, `starting_minute`,
+`ending_minute`, `event_count`, `status`.
+
+Requires the [`opendata/`](#additional-repos) directory to be present.

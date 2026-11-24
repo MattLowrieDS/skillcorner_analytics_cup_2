@@ -1,0 +1,20 @@
+# Core numerical / data dependencies (feature_eng.py, tracking_workload.py)
+numpy
+polars
+scipy
+
+# Bayesian modelling dependencies (fatigue_model.py)
+pymc[nutpie]>=6.4.0
+pytensor
+arviz
+xarray
+netCDF4
+
+# Plotting dependencies (visualize.py, fatigue-shift / convergence figures)
+matplotlib
+
+# Table formatting (scripts/rosters.py, experiments/compare_modes.py)
+tabulate
+
+# Optional: Hugging Face Hub for downloading the SkillCorner opendata-bodypose dataset
+huggingface_hub
