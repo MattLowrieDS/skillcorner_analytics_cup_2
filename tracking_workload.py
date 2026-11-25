@@ -597,33 +597,40 @@ def get_turn_speed_deg_s(
     return float(np.nanmean(window)), float(np.nanmax(window))
 
 
+def _last_valid_source_indices(
+    size: int, frames: np.ndarray, valid: np.ndarray
+) -> np.ndarray:
+    """For each frame position, the index of the latest valid source frame.
+
+    ``frames`` must be sorted ascending and ``valid`` is a same-length boolean
+    mask selecting source frames. Entries are -1 before the first valid frame.
+    Vectorising this avoids a Python-level loop over every frame per player.
+    """
+    is_source = np.zeros(size, dtype=np.int64)
+    is_source[frames[valid]] = 1
+    return np.maximum.accumulate(np.where(is_source == 1, np.arange(size), -1))
+
+
 def _dense_distance_lookup(
     df: pl.DataFrame, size: int
 ) -> Dict[int, np.ndarray]:
     lookup: Dict[int, np.ndarray] = {}
     for group_key, group in df.group_by("player_id"):
         pid_int = int(group_key[0])
-        arr = np.full(size, np.nan, dtype=np.float64)
         frames = group["frame"].to_numpy().astype(np.int64)
         dists = group["cum_total_distance_m"].to_numpy().astype(np.float64)
         order = np.argsort(frames, kind="stable")
         frames = frames[order]
         dists = dists[order]
-        arr[frames] = dists
 
-        first_idx = int(frames[0])
-        # Frames before first detection: substitute baseline = 0.0 m.
-        arr[:first_idx] = 0.0
-
-        # Forward fill detected values across undetected frames.
-        last_valid = float(dists[0])
-        for i in range(first_idx + 1, size):
-            if np.isnan(arr[i]):
-                arr[i] = last_valid
-            else:
-                last_valid = float(arr[i])
-
-        lookup[pid_int] = arr
+        # values[0] is the pre-first-detection baseline of 0.0 m and
+        # values[f + 1] is the distance recorded at frame f. Carrying the last
+        # valid source index forward gives the same result as a per-frame loop:
+        # substitute baseline before first detection, forward-fill afterwards.
+        last = _last_valid_source_indices(size, frames, ~np.isnan(dists))
+        values = np.zeros(size + 1, dtype=np.float64)
+        values[frames + 1] = dists
+        lookup[pid_int] = values[last + 1]
     return lookup
 
 
@@ -633,28 +640,19 @@ def _dense_zone_lookup(
     lookup: Dict[int, np.ndarray] = {}
     for group_key, group in df.group_by("player_id"):
         pid_int = int(group_key[0])
-        arr = np.full((size, n_zones), np.nan, dtype=np.float64)
         frames = group["frame"].to_numpy().astype(np.int64)
         zone_mat = group.select(SPEED_ZONE_COLUMNS).to_numpy().astype(np.float64)
         order = np.argsort(frames, kind="stable")
         frames = frames[order]
         zone_mat = zone_mat[order]
-        arr[frames] = zone_mat
 
-        first_idx = int(frames[0])
-        # Frames before first detection: substitute baseline = 0.0 min.
-        arr[:first_idx] = 0.0
-
-        # Forward fill zone values across undetected frames (all zones move
-        # together, so a single validity check suffices).
-        last_valid = zone_mat[0]
-        for i in range(first_idx + 1, size):
-            if np.isnan(arr[i, 0]):
-                arr[i] = last_valid
-            else:
-                last_valid = arr[i].copy()
-
-        lookup[pid_int] = arr
+        # values[0] is the pre-first-detection baseline of 0.0 min and
+        # values[f + 1] holds the zone minutes at frame f. All zones move
+        # together, so checking the first zone column suffices for validity.
+        last = _last_valid_source_indices(size, frames, ~np.isnan(zone_mat[:, 0]))
+        values = np.zeros((size + 1, n_zones), dtype=np.float64)
+        values[frames + 1] = zone_mat
+        lookup[pid_int] = values[last + 1]
     return lookup
 
 
