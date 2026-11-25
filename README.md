@@ -165,6 +165,9 @@ python scripts/rosters.py
 
 Prints one table per match to stdout; nothing is written to disk. Columns:
 `player_id`, `player_name`, `position`, `team`, `starting_minute`,
-`ending_minute`, `event_count`, `status`.
+`ending_minute`, `event_count`, `total_dist_m`, `status`.
 
-Requires the [`opendata/`](#additional-repos) directory to be present.
+`total_dist_m` is the total metres travelled by the player over the match,
+taken from the cumulative workload distance table in `tracking_workload.py`.
+
+Requires the [`opendata/`](#additional-repos) repo to be present.
