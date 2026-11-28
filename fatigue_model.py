@@ -52,9 +52,11 @@ from __future__ import annotations
 import argparse
 import os
 import platform
+import shutil
 import sys
 from typing import Any, Dict, Final, List, Optional, Tuple
 
+import arviz as az
 import numpy as np
 import polars as pl
 
@@ -66,6 +68,10 @@ import polars as pl
 # configuration during initialization.
 if sys.platform == "darwin" and platform.machine() == "x86_64":
     os.environ.setdefault("PYTENSOR_FLAGS", "cxx=/usr/bin/clang++")
+
+import pymc as pm  # noqa: E402
+import pytensor  # noqa: E402
+import pytensor.tensor as pt  # noqa: E402
 
 from feature_eng import FEATURES_CACHE, MATCH_IDS  # noqa: E402
 
@@ -219,15 +225,6 @@ def build_fatigue_model(
 
     Returns the PyMC model (requires ``pymc`` to be installed).
     """
-    try:
-        import pymc as pm
-        import pytensor.tensor as pt
-    except ImportError as exc:  # pragma: no cover - guarded optional dep
-        raise ImportError(
-            "pymc is required to build/fit the Bayesian fatigue model. "
-            "Install it with `uv add pymc`."
-        ) from exc
-
     y = model_inputs["y"]
     n_events = model_inputs["n_events"]
     n_features = model_inputs["n_features"]
@@ -336,23 +333,15 @@ def run_inference(
     anchor_feature: Optional[str] = "midhip_speed_mean",
     anchor_value: float = -1.0,
 ):
-    """Sample the fatigue model with NUTS and return the model + an InferenceData.
+    """Sample the fatigue model with NUTS and return ``(model, posterior_ds)``.
 
     Uses PyMC's default ``nutpie`` sampler when the C toolchain can compile it;
     otherwise falls back to a pure-Python PyTensor linker + PyMC legacy NUTS
     (needed on macOS toolchains that can't compile pytensor's C extension).
-    The InferenceData is rebuilt with explicit dims from
-    ``model.named_vars_to_dims`` (PyMC's auto-ArviZ conversion mis-infers dims
-    for the per-event latent variable).
+    ``pm.sample`` returns an ArviZ ``InferenceData`` / ``DataTree``; this
+    function extracts and returns the posterior ``xarray.Dataset`` for
+    downstream compatibility.
     """
-    import shutil
-    import sys
-
-    import arviz as az
-    import pytensor
-    import xarray as xr
-    from pymc.backends.arviz import coords_and_dims_for_inferencedata
-
     def _c_linker_usable() -> bool:
         """Return True if pytensor can compile its C extension (needed by nutpie)."""
         cache_dir = os.path.expanduser(
@@ -364,8 +353,6 @@ def run_inference(
         pytensor.config.linker = "cvm"
         pytensor.config.cxx = ""
         try:
-            import pytensor.tensor as pt
-
             f = pytensor.function([], pt.constant(1.0))
             f()
             return True
@@ -390,51 +377,24 @@ def run_inference(
         pytensor.config.linker = "py"
         pytensor.config.cxx = ""
 
-    import pymc as pm
-
     model = build_fatigue_model(
         model_inputs, joint=joint, anchor_feature=anchor_feature, anchor_value=anchor_value
     )
 
-    model_coords, model_dims = coords_and_dims_for_inferencedata(model)
-
     with model:
-        trace = pm.sample(
+        idata = pm.sample(
             draws=draws,
             tune=tune,
             chains=chains,
             target_accept=target_accept,
-            return_inferencedata=False,
             compute_convergence_checks=False,
             progressbar=True,
         )
 
-    observed_names = {rv.name for rv in model.observed_RVs}
-    posterior_arrays = {}
-    for name in trace.varnames:
-        if name in observed_names or name not in model_dims:
-            continue
-        arr = np.asarray(trace.get_values(name, combine=False))
-        n_var = len(model_dims[name])
-        sample_shape = arr.shape[: arr.ndim - n_var]
-        if arr.ndim == n_var:
-            # a single chain/draw collapsed; promote to (1, 1, *shape)
-            arr = arr[None, None, ...]
-            sample_shape = (1, 1)
-        elif len(sample_shape) == 1:
-            # one sample axis -> treat as draws, prepend chain=1
-            arr = arr[None, ...]
-            sample_shape = (1, sample_shape[0])
-        var_coords = {"chain": np.arange(sample_shape[0]), "draw": np.arange(sample_shape[1])}
-        for i, dname in enumerate(model_dims[name]):
-            var_coords[dname] = model_coords[dname]
-        posterior_arrays[name] = xr.DataArray(
-            arr, dims=["chain", "draw"] + model_dims[name], coords=var_coords
-        )
+    posterior = idata.posterior
+    posterior_ds = posterior.to_dataset() if hasattr(posterior, "to_dataset") else posterior
 
-    idata = xr.Dataset(posterior_arrays)
-
-    return model, idata
+    return model, posterior_ds
 
 
 # ---------------------------------------------------------------------------
@@ -522,6 +482,7 @@ def run_fatigue_model(
     plot_path: Optional[str] = None,
     holdout_minute_start: Optional[float] = None,
     holdout_minute_end: Optional[float] = None,
+    output_model_diagram: bool = False,
 ) -> str:
     """Load features, hold out one random sample, build the hierarchical
     Bayesian model, run NUTS, persist the InferenceData trace to NetCDF, and generate
@@ -546,7 +507,7 @@ def run_fatigue_model(
             mode default from TRAIN_MODES.
         holdout_seed: Random seed for reproducible holdout selection (None = random).
         plot_path: Output path for the fatigue-shift PNG.  Defaults to
-            ``visuals/fatigue_shift_holdout{mode_suffix}.png`` in the
+            ``visuals/fatigue_shift_holdout_{train_mode}.png`` in the
             ``visuals/`` folder of the repository root (no suffix for full mode).
         holdout_minute_start: Earliest match minute (inclusive) the holdout event
             may occur at. If only this is set, minute must be >= start.
@@ -555,11 +516,6 @@ def run_fatigue_model(
             If both are unset, the holdout row is chosen uniformly at random as
             before.
     """
-    try:
-        import arviz as az
-    except ImportError as exc:
-        raise ImportError("arviz is required to save the trace.") from exc
-
     # ---- Resolve train mode ----
     if train_mode not in TRAIN_MODES:
         raise ValueError(
@@ -578,8 +534,8 @@ def run_fatigue_model(
     print(f"[*] Train mode: {train_mode}  ({len(feature_cols)} response features)")
     print(f"[*] Anchor: {anchor_feature} = {anchor_value}")
 
-    out_dir = out_dir or os.path.join(_ROOT, "model_data")
-    os.makedirs(out_dir, exist_ok=True)
+    model_data_dir = out_dir or os.path.join(_ROOT, "model_data")
+    os.makedirs(model_data_dir, exist_ok=True)
 
     # ------------------------------------------------------------------ #
     # 1. Load & clean feature data                                        #
@@ -661,9 +617,9 @@ def run_fatigue_model(
     # ------------------------------------------------------------------ #
     model_inputs = _to_model_inputs(train_df, feature_cols)
 
-    mode_suffix = f"_{train_mode}" if train_mode != "full" else ""
+    mode_suffix = f"_{train_mode}"
     joint_suffix = "_joint" if joint else ""
-    trace_path = os.path.join(out_dir, f"fatigue_trace{mode_suffix}{joint_suffix}.nc")
+    trace_path = os.path.join(model_data_dir, f"fatigue_trace{mode_suffix}{joint_suffix}.nc")
 
     # ------------------------------------------------------------------ #
     # 3b. Build model on training data & run NUTS                        #
@@ -679,11 +635,16 @@ def run_fatigue_model(
         anchor_value=anchor_value,
     )
 
+    if output_model_diagram:
+        graph = pm.model_to_graphviz(model)
+        graph.render(f"pymc_model_diagram{mode_suffix}", directory=model_data_dir, format="png", cleanup=True)
+        print(f"[✓] Wrote GraphViz model diagram -> {model_data_dir}/pymc_model_diagram{mode_suffix}.png")
+
     trace.to_netcdf(trace_path)
     print(f"[✓] Wrote InferenceData trace -> {trace_path}")
 
     # Model convergence plot saved to the visuals/ folder.
-    plot_convergence_trace(trace, mode_suffix=mode_suffix)
+    plot_convergence_trace(trace, out_path=f"{model_data_dir}/fatigue_convergence{mode_suffix}.png")
 
     # Summary of the fatigue slope (primary quantity of interest).
     try:
@@ -763,20 +724,23 @@ def main() -> None:
              "'tracking' (8 tracking mean+max features only), "
              "or 'full' (tracking + pose, 19 total). Default: full.",
     )
+    parser.add_argument(
+        "--output_model_diagram",
+        action="store_true",
+        help="Outputs a graphviz diagram of the model to a file named 'pymc_model_diagram.png' in the current working directory.",
+    )
     args = parser.parse_args()
 
-    try:
-        run_fatigue_model(
-            train_mode=args.train_mode,
-            draws=args.draws,
-            tune=args.tune,
-            chains=args.chains,
-            holdout_seed=args.holdout_seed,
-            holdout_minute_start=args.holdout_minute_start,
-            holdout_minute_end=args.holdout_minute_end,
-        )
-    except ImportError as exc:
-        print(f"[!] Skipping model training (missing dependency): {exc}")
+    run_fatigue_model(
+        train_mode=args.train_mode,
+        draws=args.draws,
+        tune=args.tune,
+        chains=args.chains,
+        holdout_seed=args.holdout_seed,
+        holdout_minute_start=args.holdout_minute_start,
+        holdout_minute_end=args.holdout_minute_end,
+        output_model_diagram=args.output_model_diagram,
+    )
 
 
 if __name__ == "__main__":

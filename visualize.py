@@ -24,11 +24,29 @@ The animation can also be driven as a standalone script::
 
 from __future__ import annotations
 
+import argparse
 import os
 from typing import Any, Dict, List, Optional, Tuple
 
+import matplotlib
 import numpy as np
 import polars as pl
+from scipy.signal import butter, filtfilt
+from scipy.stats import gaussian_kde
+
+matplotlib.use("Agg")
+
+import arviz as az  # noqa: E402
+import matplotlib.gridspec as gridspec  # noqa: E402
+import matplotlib.pyplot as plt  # noqa: E402
+from matplotlib.animation import FFMpegWriter, FuncAnimation, PillowWriter  # noqa: E402
+from matplotlib.lines import Line2D  # noqa: E402
+from matplotlib.patches import Patch  # noqa: E402
+
+from tracking_workload import (  # noqa: E402
+    compute_match_workload,
+    get_or_build_workload_tables,
+)
 
 _ROOT = os.path.dirname(os.path.abspath(__file__))
 _VISUALS_DIR = os.path.join(_ROOT, "visuals")
@@ -64,7 +82,6 @@ def _load_empirical_trace(path: str):
     """Load (and cache) a fitted trace used for empirical hyperprior stats."""
     if path not in _EMPIRICAL_TRACE_CACHE:
         try:
-            import arviz as az
             _EMPIRICAL_TRACE_CACHE[path] = az.from_netcdf(path)
         except Exception:
             _EMPIRICAL_TRACE_CACHE[path] = None
@@ -233,9 +250,6 @@ def _build_fatigue_shift_figure(include_speed_panel: bool = False):
     ``ax_speed`` (and twinned ``ax_speed_right``) occupying the top row and
     the 3 fatigue-shift panels on the bottom.
     """
-    import matplotlib.pyplot as plt
-    import matplotlib.gridspec as gridspec
-
     if not include_speed_panel:
         fig = plt.figure(figsize=(24, 6), facecolor=_BG_FIG)
         gs_outer = gridspec.GridSpec(
@@ -294,7 +308,6 @@ def compute_metabolic_power(
             raise ValueError(
                 "Either (x, y) coordinates or (speed, accel) arrays must be provided."
             )
-        from scipy.signal import butter, filtfilt
         dt = 1.0 / fps
         nyquist = 0.5 * fps
         b, a = butter(N=4, Wn=cutoff_hz / nyquist, btype="low")
@@ -359,7 +372,6 @@ def _load_player_workload_metrics(
                 print(f"[!] Could not read player workload from {tracking_path}: {exc}")
         elif tracking_path.endswith(".jsonl"):
             try:
-                from tracking_workload import compute_match_workload
                 m_id = match_id or "unknown"
                 wl_df = compute_match_workload(tracking_path, m_id)
                 df_data = wl_df.filter(pl.col("player_id") == player_id).select(
@@ -386,7 +398,6 @@ def _load_player_workload_metrics(
         )
         if os.path.exists(extrap_path):
             try:
-                from tracking_workload import get_or_build_workload_tables
                 tables = get_or_build_workload_tables(match_id, root_dir)
                 arr_sp = tables.get("speed", {}).get(player_id)
                 arr_ac = tables.get("accel", {}).get(player_id)
@@ -782,10 +793,6 @@ def _draw_fatigue_shift(
     :func:`animate_holdout_shifts` (one redraw per event).  All axes are
     restyled on every call so the drawing works on freshly-cleared axes.
     """
-    from matplotlib.lines import Line2D
-    from matplotlib.patches import Patch
-    from scipy.stats import gaussian_kde
-
     baseline_f, event_f = _compute_holdout_fatigue_factor(
         holdout_row, model_inputs, trace, feature_cols, train_mode, joint
     )
@@ -1007,10 +1014,6 @@ def plot_fatigue_shift(
         mode_suffix = f"_{train_mode}" if train_mode != "full" else ""
         out_path = _visuals_path(f"fatigue_shift_holdout{mode_suffix}.png")
 
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
     fig, ax_kde, ax_feat, ax_cont, ax2 = _build_fatigue_shift_figure()
     _draw_fatigue_shift(
         fig, ax_kde, ax_feat, ax_cont, ax2,
@@ -1207,11 +1210,6 @@ def animate_holdout_shifts(
     if output_format not in ("mp4", "gif"):
         raise ValueError("output_format must be 'mp4' or 'gif'.")
 
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    from matplotlib.animation import FuncAnimation, FFMpegWriter, PillowWriter
-
     out_dir = out_dir or _VISUALS_DIR
     os.makedirs(out_dir, exist_ok=True)
 
@@ -1360,8 +1358,6 @@ def animate_holdout_shifts(
 
 def main() -> None:
     """Standalone CLI: animate holdout shift plots over a minute range."""
-    import argparse
-
     parser = argparse.ArgumentParser(
         description=(
             "Animate the 3-panel fatigue-shift plot for every event in a "
@@ -1437,11 +1433,6 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    try:
-        import arviz as az
-    except ImportError as exc:
-        raise ImportError("arviz is required to load the trace.") from exc
-
     feature_cols = _MODE_FEATURE_COLS[args.train_mode]
 
     candidates, model_inputs = _load_animation_data(
@@ -1503,18 +1494,9 @@ def plot_convergence_trace(
         out_path = _visuals_path(f"fatigue_convergence{mode_suffix}.png")
 
     try:
-        import arviz as az
-        import matplotlib
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-
         # prune variables so the subplot count stays under
         # rcParams['plot.max_subplots'] (default 40). plot_trace raises
         # before returning a figure, so we must limit the input data.
-        print(trace.data_vars)
-        print("Coord names:", trace._coord_names)
-        for name, var in trace.data_vars.items():
-          print(f"{name:20s} dims={var.dims}  shape={var.shape}")
         az.plot_trace(trace, var_names=["f_latent"], coords={"event": slice(0, 39)}) #, compact=True)
         plt.savefig(out_path, dpi=150, bbox_inches="tight")
         plt.close()
