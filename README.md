@@ -91,7 +91,7 @@ python feature_eng.py
 
 ---
 
-## `fatigue_model.py`
+## `train_model.py` (model defined in `fatigue_model.py`)
 
 Implements Phase 2: hierarchical Bayesian fatigue model (PyMC) with partial
 pooling event → player → match and a latent per-player fatigue trajectory.
@@ -101,7 +101,7 @@ pooling event → player → match and a latent per-player fatigue trajectory.
 Run via:
 
 ```bash
-python fatigue_model.py [options]
+python train_model.py [options]
 ```
 
 | Option | Type | Default | Description |
@@ -112,6 +112,8 @@ python fatigue_model.py [options]
 | `--draws` | int | `100` | Number of posterior draws per chain. |
 | `--tune` | int | `100` | Number of tuning steps per chain. |
 | `--chains` | int | `4` | Number of MCMC chains. |
+| `--match_pooling` | str | `none` | Pooling of match-level hyperpriors: `none` (independent per match), `partial` (shared global distribution, non-centred) or `complete` (one shared set). Non-`none` variants write `fatigue_trace_<mode>_<pooling>.nc`. |
+| `--random_seed` | int | `None` | Seed for NUTS sampling. |
 | `--train_mode` | str | `full` | Feature-set mode: `pose` (11 pose biomechanical features), `tracking` (8 tracking mean+max/min features), or `full` (tracking + pose, 19 features). Default: `full`. |
 
 Note: the programmatic defaults in `run_fatigue_model()` are `draws=500`, `tune=500`, `chains=4`; the CLI defaults are `draws=100`, `tune=100`.
@@ -132,21 +134,21 @@ Note: the programmatic defaults in `run_fatigue_model()` are `draws=500`, `tune=
 python feature_eng.py
 
 # 2. Fit the Bayesian fatigue model (expects .cache/features/*_fatigue_features.parquet)
-python fatigue_model.py --train_mode full
+python train_model.py --train_mode full
 ```
 
 Mode-specific examples:
 
 ```bash
-python fatigue_model.py --train_mode pose --draws 100 --tune 100
-python fatigue_model.py --train_mode tracking --draws 100 --tune 100
-python fatigue_model.py --train_mode full --draws 100 --tune 100
+python train_model.py --train_mode pose --draws 100 --tune 100
+python train_model.py --train_mode tracking --draws 100 --tune 100
+python train_model.py --train_mode full --draws 100 --tune 100
 ```
 
 Holdout can be constrained to a minute window, e.g.:
 
 ```bash
-python fatigue_model.py --train_mode full --holdout_minute_start 60 --holdout_minute_end 90
+python train_model.py --train_mode full --holdout_minute_start 60 --holdout_minute_end 90
 ```
 
 ---

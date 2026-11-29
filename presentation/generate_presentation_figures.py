@@ -35,7 +35,7 @@ from scipy.stats import linregress, spearmanr
 import xarray as xr
 
 from feature_eng import FEATURES_CACHE, MATCH_IDS
-from fatigue_model import TRAIN_MODES, POSE_FEATURE_COLS, TRACKING_FEATURE_COLS, FULL_FEATURE_COLS
+from train_model import TRAIN_MODES, POSE_FEATURE_COLS, TRACKING_FEATURE_COLS, FULL_FEATURE_COLS
 from experiments.compare_modes import load_trace, build_inputs_for_mode, posterior_mean, align_by_player
 
 ASSETS_DIR = os.path.join(_ROOT, "presentation", "assets")

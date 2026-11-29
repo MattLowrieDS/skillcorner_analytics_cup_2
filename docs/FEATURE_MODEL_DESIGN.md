@@ -100,7 +100,7 @@ In addition to kinematic features, `feature_eng.py` extracts contextual covariat
 
 # Hierarchical Bayesian Fatigue Model
 
-This document provides a comprehensive technical reference for the Hierarchical Bayesian Fatigue Model implemented in [`fatigue_model.py`](fatigue_model.py). 
+This document provides a comprehensive technical reference for the Hierarchical Bayesian Fatigue Model implemented in [`fatigue_model.py`](fatigue_model.py) (model definition, `build_fatigue_model`) and trained via [`train_model.py`](train_model.py). The match-level hyperpriors support three pooling variants (`--match_pooling none/partial/complete`); see `plan_docs/MATCH_POOLING_COMPARISON.md`. 
 
 The model tracks latent physical fatigue accumulation across professional football matches by synthesizing multi-dimensional 3D kinematic body-pose features and tracking workload metrics, while accounting for event context and hierarchical clustering across matches and players.
 
