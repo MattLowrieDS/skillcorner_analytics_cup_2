@@ -196,6 +196,7 @@ def run_inference(
     anchor_feature: Optional[str] = "midhip_speed_mean",
     anchor_value: float = -1.0,
     match_pooling: str = "none",
+    player_noncentered: bool = False,
     random_seed: Optional[int] = None,
     return_idata: bool = False,
 ):
@@ -256,6 +257,7 @@ def run_inference(
         anchor_feature=anchor_feature,
         anchor_value=anchor_value,
         match_pooling=match_pooling,
+        player_noncentered=player_noncentered,
     )
 
     t0 = time.time()
@@ -388,6 +390,7 @@ def run_fatigue_model(
     output_model_diagram: bool = False,
     match_pooling: str = "none",
     random_seed: Optional[int] = None,
+    player_noncentered: bool = False,
 ) -> str:
     """Load features, hold out one random sample, build the hierarchical
     Bayesian model, run NUTS, persist the InferenceData trace to NetCDF, and generate
@@ -526,11 +529,12 @@ def run_fatigue_model(
     joint_suffix = "_joint" if joint else ""
     # "none" keeps the historical file names; pooled variants get a suffix.
     pooling_suffix = "" if match_pooling == "none" else f"_{match_pooling}"
+    nc_suffix = "_nc" if player_noncentered else ""
     trace_path = os.path.join(
-        model_data_dir, f"fatigue_trace{mode_suffix}{joint_suffix}{pooling_suffix}.nc"
+        model_data_dir, f"fatigue_trace{mode_suffix}{joint_suffix}{pooling_suffix}{nc_suffix}.nc"
     )
     idata_path = os.path.join(
-        model_data_dir, f"fatigue_idata{mode_suffix}{joint_suffix}_{match_pooling}.nc"
+        model_data_dir, f"fatigue_idata{mode_suffix}{joint_suffix}_{match_pooling}{nc_suffix}.nc"
     )
     print(f"[*] Match pooling: {match_pooling}")
 
@@ -547,6 +551,7 @@ def run_fatigue_model(
         anchor_feature=anchor_feature,
         anchor_value=anchor_value,
         match_pooling=match_pooling,
+        player_noncentered=player_noncentered,
         random_seed=random_seed,
         return_idata=True,
     )
@@ -655,6 +660,11 @@ def main() -> None:
              "(one shared set).",
     )
     parser.add_argument(
+        "--player_noncentered",
+        action="store_true",
+        help="Non-centred player-level alpha_p/beta_p (mu + sigma*z). Output files get an '_nc' suffix.",
+    )
+    parser.add_argument(
         "--random_seed",
         type=int,
         default=None,
@@ -678,6 +688,7 @@ def main() -> None:
         output_model_diagram=args.output_model_diagram,
         match_pooling=args.match_pooling,
         random_seed=args.random_seed,
+        player_noncentered=args.player_noncentered,
     )
 
 

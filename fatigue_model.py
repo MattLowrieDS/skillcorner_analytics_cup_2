@@ -50,6 +50,7 @@ def build_fatigue_model(
     anchor_feature: Optional[str] = "midhip_speed_mean",
     anchor_value: float = -1.0,
     match_pooling: str = "none",
+    player_noncentered: bool = False,
 ):
     """Build the hierarchical Bayesian fatigue model.
 
@@ -63,6 +64,10 @@ def build_fatigue_model(
     ``"none"`` (default, independent per match), ``"partial"`` or ``"complete"``.
     The variables ``mu_match``, ``sigma_match``, ``nu_match`` and ``tau_match``
     (dims ``match``) exist in every variant.
+
+    ``player_noncentered`` reparameterises player-level ``alpha_p`` / ``beta_p``
+    as ``mu + sigma * z`` (same model, avoids the funnel); ``alpha_p`` and
+    ``beta_p`` keep their names and become Deterministics.
 
     Returns the PyMC model.
     """
@@ -186,14 +191,31 @@ def build_fatigue_model(
         # so the player-level priors are keyed by the player's own match.
         # alpha_p[p]: player p's fatigue intercept, partially pooled toward their match's
         #   mu_match with spread sigma_match (the hyperpriors above set its prior).
-        alpha_p = pm.Normal(
-            "alpha_p", mu=mu_match[player_match_idx], sigma=sigma_match[player_match_idx], dims="player"
-        )
-        # beta_p[p]: player p's fatigue slope (SD speed lost per 10 km), pooled toward
-        #   nu_match with spread tau_match. Positive = accumulating fatigue.
-        beta_p = pm.Normal(
-            "beta_p", mu=nu_match[player_match_idx], sigma=tau_match[player_match_idx], dims="player"
-        )
+        if player_noncentered:
+            # z_alpha[p]: standardised intercept offset, Normal(0, 1); independent of sigma_match
+            #   so NUTS avoids the funnel. alpha_p = mu_match + sigma_match * z_alpha.
+            z_alpha = pm.Normal("z_alpha", mu=0.0, sigma=1.0, dims="player")
+            # z_beta[p]: standardised slope offset, Normal(0, 1). beta_p = nu_match + tau_match * z_beta.
+            z_beta = pm.Normal("z_beta", mu=0.0, sigma=1.0, dims="player")
+            alpha_p = pm.Deterministic(
+                "alpha_p",
+                mu_match[player_match_idx] + sigma_match[player_match_idx] * z_alpha,
+                dims="player",
+            )
+            beta_p = pm.Deterministic(
+                "beta_p",
+                nu_match[player_match_idx] + tau_match[player_match_idx] * z_beta,
+                dims="player",
+            )
+        else:
+            alpha_p = pm.Normal(
+                "alpha_p", mu=mu_match[player_match_idx], sigma=sigma_match[player_match_idx], dims="player"
+            )
+            # beta_p[p]: player p's fatigue slope (SD speed lost per 10 km), pooled toward
+            #   nu_match with spread tau_match. Positive = accumulating fatigue.
+            beta_p = pm.Normal(
+                "beta_p", mu=nu_match[player_match_idx], sigma=tau_match[player_match_idx], dims="player"
+            )
 
         # progress: match progress (cumulative distance / 10 km), the time covariate
         #   of the latent fatigue trajectory (data, not a parameter).
