@@ -1,0 +1,10 @@
+.DS_Store
+.cache/
+.vscode/
+__pycache__/
+model_data/
+
+# External git repos (submodules/cloned)
+opendata/
+skillcorner_pose_viz/
+raw/
