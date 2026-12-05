@@ -42,6 +42,7 @@ import pymc as pm  # noqa: E402
 import pytensor.tensor as pt  # noqa: E402
 
 MATCH_POOLING_MODES = ("none", "partial", "complete")
+POSITION_EFFECT_MODES = ("none", "fixed", "random")
 
 
 def build_fatigue_model(
@@ -51,6 +52,7 @@ def build_fatigue_model(
     anchor_value: float = -1.0,
     match_pooling: str = "none",
     player_noncentered: bool = False,
+    position_effect: str = "none",
 ):
     """Build the hierarchical Bayesian fatigue model.
 
@@ -69,11 +71,21 @@ def build_fatigue_model(
     as ``mu + sigma * z`` (same model, avoids the funnel); ``alpha_p`` and
     ``beta_p`` keep their names and become Deterministics.
 
+    ``position_effect`` adds a per-position offset to the prior means of
+    ``alpha_p`` and ``beta_p``: ``"none"`` (default, no position effect),
+    ``"fixed"`` (``ZeroSumNormal`` offsets ``delta_alpha_pos`` and
+    ``delta_beta_pos``), or ``"random"`` (non-centred hierarchical Normal
+    offsets with learned scales ``sigma_pos_alpha`` and ``sigma_pos_beta``).
+
     Returns the PyMC model.
     """
     if match_pooling not in MATCH_POOLING_MODES:
         raise ValueError(
             f"Unknown match_pooling {match_pooling!r}; choose from {list(MATCH_POOLING_MODES)}"
+        )
+    if position_effect not in POSITION_EFFECT_MODES:
+        raise ValueError(
+            f"Unknown position_effect {position_effect!r}; choose from {list(POSITION_EFFECT_MODES)}"
         )
 
     y = model_inputs["y"]
@@ -96,6 +108,10 @@ def build_fatigue_model(
         "player": np.arange(n_players),
         "subtype": np.arange(n_subtypes),
     }
+    if position_effect != "none":
+        player_pos_idx = model_inputs["player_pos_idx"]
+        position_uniques = model_inputs["position_uniques"]
+        coords["position"] = position_uniques
 
     with pm.Model(coords=coords) as model:
         # ================= Match-level hyperpriors =================
@@ -186,35 +202,73 @@ def build_fatigue_model(
             )
             tau_match = pm.Deterministic("tau_match", pt.repeat(tau_0, n_matches), dims="match")
 
-        # ================= Player-level intercept & slope (centred) =================
+        # ================= Position-level effects (optional) =================
+        if position_effect == "fixed":
+            # Sum-to-zero constraint breaks additive collinearity with mu_match / nu_match
+            # without privileging an arbitrary reference position.
+            if len(position_uniques) >= 2:
+                delta_alpha_pos = pm.ZeroSumNormal(
+                    "delta_alpha_pos", sigma=0.5, dims="position"
+                )
+                delta_beta_pos = pm.ZeroSumNormal(
+                    "delta_beta_pos", sigma=0.25, dims="position"
+                )
+            else:
+                delta_alpha_pos = pm.Deterministic(
+                    "delta_alpha_pos", pt.zeros(len(position_uniques)), dims="position"
+                )
+                delta_beta_pos = pm.Deterministic(
+                    "delta_beta_pos", pt.zeros(len(position_uniques)), dims="position"
+                )
+            mu_alpha_p = mu_match[player_match_idx] + delta_alpha_pos[player_pos_idx]
+            mu_beta_p = nu_match[player_match_idx] + delta_beta_pos[player_pos_idx]
+        elif position_effect == "random":
+            # Non-centred hierarchical Normal random effects across positions.
+            sigma_pos_alpha = pm.HalfNormal("sigma_pos_alpha", sigma=0.5)
+            sigma_pos_beta = pm.HalfNormal("sigma_pos_beta", sigma=0.25)
+            z_pos_alpha = pm.Normal("z_pos_alpha", mu=0.0, sigma=1.0, dims="position")
+            z_pos_beta = pm.Normal("z_pos_beta", mu=0.0, sigma=1.0, dims="position")
+            delta_alpha_pos = pm.Deterministic(
+                "delta_alpha_pos", sigma_pos_alpha * z_pos_alpha, dims="position"
+            )
+            delta_beta_pos = pm.Deterministic(
+                "delta_beta_pos", sigma_pos_beta * z_pos_beta, dims="position"
+            )
+            mu_alpha_p = mu_match[player_match_idx] + delta_alpha_pos[player_pos_idx]
+            mu_beta_p = nu_match[player_match_idx] + delta_beta_pos[player_pos_idx]
+        else:
+            mu_alpha_p = mu_match[player_match_idx]
+            mu_beta_p = nu_match[player_match_idx]
+
+        # ================= Player-level intercept & slope ==========================
         # match_idx is per-event; player_match_idx is per-player (size n_players),
         # so the player-level priors are keyed by the player's own match.
         # alpha_p[p]: player p's fatigue intercept, partially pooled toward their match's
-        #   mu_match with spread sigma_match (the hyperpriors above set its prior).
+        #   mu_match (plus any position offset) with spread sigma_match.
         if player_noncentered:
             # z_alpha[p]: standardised intercept offset, Normal(0, 1); independent of sigma_match
-            #   so NUTS avoids the funnel. alpha_p = mu_match + sigma_match * z_alpha.
+            #   so NUTS avoids the funnel. alpha_p = mu_alpha_p + sigma_match * z_alpha.
             z_alpha = pm.Normal("z_alpha", mu=0.0, sigma=1.0, dims="player")
-            # z_beta[p]: standardised slope offset, Normal(0, 1). beta_p = nu_match + tau_match * z_beta.
+            # z_beta[p]: standardised slope offset, Normal(0, 1). beta_p = mu_beta_p + tau_match * z_beta.
             z_beta = pm.Normal("z_beta", mu=0.0, sigma=1.0, dims="player")
             alpha_p = pm.Deterministic(
                 "alpha_p",
-                mu_match[player_match_idx] + sigma_match[player_match_idx] * z_alpha,
+                mu_alpha_p + sigma_match[player_match_idx] * z_alpha,
                 dims="player",
             )
             beta_p = pm.Deterministic(
                 "beta_p",
-                nu_match[player_match_idx] + tau_match[player_match_idx] * z_beta,
+                mu_beta_p + tau_match[player_match_idx] * z_beta,
                 dims="player",
             )
         else:
             alpha_p = pm.Normal(
-                "alpha_p", mu=mu_match[player_match_idx], sigma=sigma_match[player_match_idx], dims="player"
+                "alpha_p", mu=mu_alpha_p, sigma=sigma_match[player_match_idx], dims="player"
             )
             # beta_p[p]: player p's fatigue slope (SD speed lost per 10 km), pooled toward
-            #   nu_match with spread tau_match. Positive = accumulating fatigue.
+            #   mu_beta_p with spread tau_match. Positive = accumulating fatigue.
             beta_p = pm.Normal(
-                "beta_p", mu=nu_match[player_match_idx], sigma=tau_match[player_match_idx], dims="player"
+                "beta_p", mu=mu_beta_p, sigma=tau_match[player_match_idx], dims="player"
             )
 
         # progress: match progress (cumulative distance / 10 km), the time covariate

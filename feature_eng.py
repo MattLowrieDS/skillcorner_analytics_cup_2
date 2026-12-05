@@ -51,6 +51,7 @@ if _POSEVIZ_PATH not in sys.path:
 from skillcorner_pose_viz.constants import ALL_JOINTS  # noqa: E402
 from skillcorner_pose_viz.data_loading import (  # noqa: E402
     get_line_offsets,
+    load_player_position_map,
     load_player_team_map,
     load_pose_data,
 )
@@ -86,6 +87,9 @@ MAX_ERROR_CM: Final[float] = 20.0
 
 DATALOAD_CACHE = os.path.join(_ROOT, ".cache", "data")
 FEATURES_CACHE = os.path.join(_ROOT, ".cache", "features")
+
+EXCLUDED_POSITIONS: Final[frozenset[str]] = frozenset({"GK"})
+POSITION_MERGE_MAP: Final[Dict[str, str]] = {"LM": "LDM", "RM": "RDM"}
 
 
 # ---------------------------------------------------------------------------
@@ -348,6 +352,7 @@ def extract_event_features(
     speed_lookup: Optional[Dict[int, np.ndarray]] = None,
     turn_radius_xy_lookup: Optional[Dict[int, np.ndarray]] = None,
     turn_speed_deg_s_lookup: Optional[Dict[int, np.ndarray]] = None,
+    position_map: Optional[Dict[int, str]] = None,
 ) -> List[Dict[str, Any]]:
     """Extract kinematics only for the actor tagged in the event window.
 
@@ -370,6 +375,19 @@ def extract_event_features(
         pid = int(target_player_id)
     except (ValueError, TypeError):
         return []
+
+    raw_pos = row.get("player_position")
+    if isinstance(raw_pos, str) and raw_pos.strip():
+        player_position: Optional[str] = raw_pos.strip()
+    elif position_map is not None:
+        player_position = position_map.get(pid)
+    else:
+        player_position = None
+
+    if player_position in EXCLUDED_POSITIONS:
+        return []
+    if player_position is not None:
+        player_position = POSITION_MERGE_MAP.get(player_position, player_position)
 
     start_frame = int(row["frame_start"])
     end_frame = int(row["frame_end"])
@@ -471,6 +489,7 @@ def extract_event_features(
         "match_id": match_id,
         "player_id": pid,
         "team_id": team_map.get(pid),
+        "player_position": player_position,
         "event_index": event_index,
         "period": period,
         "minute_start": minute_start,
@@ -525,6 +544,7 @@ def build_features_for_match(
     )
 
     team_map = load_player_team_map(root_dir, match_id)
+    position_map = load_player_position_map(root_dir, match_id)
 
     offsets = get_line_offsets(jsonl_path, cache_dir=DATALOAD_CACHE, force_rebuild=force_rebuild_index)
 
@@ -559,6 +579,7 @@ def build_features_for_match(
             speed_lookup=speed_lookup,
             turn_radius_xy_lookup=turn_radius_xy_lookup,
             turn_speed_deg_s_lookup=turn_speed_deg_s_lookup,
+            position_map=position_map,
         )
         all_rows.extend(rows)
 

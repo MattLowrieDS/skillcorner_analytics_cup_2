@@ -62,7 +62,7 @@ import pytensor  # noqa: E402
 import pytensor.tensor as pt  # noqa: E402
 
 from feature_eng import FEATURES_CACHE, MATCH_IDS  # noqa: E402
-from fatigue_model import build_fatigue_model  # noqa: E402
+from fatigue_model import POSITION_EFFECT_MODES, build_fatigue_model  # noqa: E402
 
 from visualize import plot_convergence_trace, plot_fatigue_shift  # noqa: E402
 
@@ -111,6 +111,9 @@ def _to_model_inputs(
     has_distance = "cum_total_distance_m" in df.columns
     if has_distance:
         keep_cols.append("cum_total_distance_m")
+    has_position = "player_position" in df.columns
+    if has_position:
+        keep_cols.append("player_position")
     # Drop rows with any missing/NaN values (Polars drop_nulls does not catch
     # NaN floats; PyMC cannot model NaN observations cleanly under partial pooling).
     pdf = df.select(keep_cols).filter(_valid_rows_mask(df, keep_cols))
@@ -123,10 +126,12 @@ def _to_model_inputs(
     match_codes, match_uniques = _factorize_series(pdf["match_id"])
     player_codes, player_uniques = _factorize_series(pdf["player_id"])
 
-    # Per-player match assignment (aligned to player_uniques order), used as the
-    # match-level prior mean for the player-level intercept/slope.
+    # Per-player match (and optional position) assignment, aligned to player_uniques order.
+    unique_cols = ["player_id", "match_id"]
+    if has_position:
+        unique_cols.append("player_position")
     uniques_df = (
-        pdf.select(["player_id", "match_id"])
+        pdf.select(unique_cols)
         .unique(subset=["player_id"], keep="first", maintain_order=True)
     )
     player_to_match = dict(
@@ -136,6 +141,22 @@ def _to_model_inputs(
     player_match_idx = np.array(
         [match_code_of[player_to_match[p]] for p in player_uniques], dtype=np.int64
     )
+
+    pos_extras: Dict[str, Any] = {}
+    if has_position:
+        player_to_pos = dict(
+            zip(uniques_df["player_id"].to_list(), uniques_df["player_position"].to_list())
+        )
+        position_uniques = sorted({player_to_pos[p] for p in player_uniques})
+        pos_code_of = {pos: i for i, pos in enumerate(position_uniques)}
+        player_pos_idx = np.array(
+            [pos_code_of[player_to_pos[p]] for p in player_uniques], dtype=np.int64
+        )
+        pos_extras = {
+            "player_pos_idx": player_pos_idx,
+            "n_positions": int(len(position_uniques)),
+            "position_uniques": position_uniques,
+        }
 
     # Standardize features (z-score) so all metrics have mean 0, variance 1.
     # This aligns feature scales with standard Normal(0, 1) and HalfNormal(1) priors
@@ -178,6 +199,7 @@ def _to_model_inputs(
         "match_uniques": list(match_uniques),
         "player_uniques": list(player_uniques),
         "subtype_uniques": list(subtype_uniques),
+        **pos_extras,
     }
 
 
@@ -197,6 +219,7 @@ def run_inference(
     anchor_value: float = -1.0,
     match_pooling: str = "none",
     player_noncentered: bool = False,
+    position_effect: str = "none",
     random_seed: Optional[int] = None,
     return_idata: bool = False,
 ):
@@ -251,6 +274,12 @@ def run_inference(
         pytensor.config.linker = "py"
         pytensor.config.cxx = ""
 
+    if position_effect != "none" and "player_pos_idx" not in model_inputs:
+        raise ValueError(
+            "position_effect requires 'player_position' in feature table; "
+            "re-run `python feature_eng.py`."
+        )
+
     model = build_fatigue_model(
         model_inputs,
         joint=joint,
@@ -258,6 +287,7 @@ def run_inference(
         anchor_value=anchor_value,
         match_pooling=match_pooling,
         player_noncentered=player_noncentered,
+        position_effect=position_effect,
     )
 
     t0 = time.time()
@@ -391,6 +421,7 @@ def run_fatigue_model(
     match_pooling: str = "none",
     random_seed: Optional[int] = None,
     player_noncentered: bool = False,
+    position_effect: str = "none",
 ) -> str:
     """Load features, hold out one random sample, build the hierarchical
     Bayesian model, run NUTS, persist the InferenceData trace to NetCDF, and generate
@@ -530,13 +561,17 @@ def run_fatigue_model(
     # "none" keeps the historical file names; pooled variants get a suffix.
     pooling_suffix = "" if match_pooling == "none" else f"_{match_pooling}"
     nc_suffix = "_nc" if player_noncentered else ""
+    pos_suffix = "" if position_effect == "none" else f"_pos_{position_effect}"
     trace_path = os.path.join(
-        model_data_dir, f"fatigue_trace{mode_suffix}{joint_suffix}{pooling_suffix}{nc_suffix}.nc"
+        model_data_dir,
+        f"fatigue_trace{mode_suffix}{joint_suffix}{pooling_suffix}{nc_suffix}{pos_suffix}.nc",
     )
     idata_path = os.path.join(
-        model_data_dir, f"fatigue_idata{mode_suffix}{joint_suffix}_{match_pooling}{nc_suffix}.nc"
+        model_data_dir,
+        f"fatigue_idata{mode_suffix}{joint_suffix}_{match_pooling}{nc_suffix}{pos_suffix}.nc",
     )
     print(f"[*] Match pooling: {match_pooling}")
+    print(f"[*] Position effect: {position_effect}")
 
     # ------------------------------------------------------------------ #
     # 3b. Build model on training data & run NUTS                        #
@@ -552,12 +587,13 @@ def run_fatigue_model(
         anchor_value=anchor_value,
         match_pooling=match_pooling,
         player_noncentered=player_noncentered,
+        position_effect=position_effect,
         random_seed=random_seed,
         return_idata=True,
     )
 
     # Full InferenceData (posterior + sample_stats + event-level log-likelihood)
-    # for model comparison (experiments/compare_pooling.py).
+    # for model comparison (experiments/compare_models.py).
     idata.to_netcdf(idata_path)
     print(f"[✓] Wrote full InferenceData -> {idata_path}")
 
@@ -577,6 +613,13 @@ def run_fatigue_model(
         print("Summary of beta_p:")
         summary = az.summary(trace, var_names=["beta_p"], round_to=3)
         print(summary.to_string())
+        if position_effect != "none":
+            pos_vars = ["delta_alpha_pos", "delta_beta_pos"]
+            if position_effect == "random":
+                pos_vars.extend(["sigma_pos_alpha", "sigma_pos_beta"])
+            print(f"Summary of position effects ({position_effect}):")
+            pos_summary = az.summary(trace, var_names=pos_vars, round_to=3)
+            print(pos_summary.to_string())
         print("Summary of f_latent:")
         lat_summ = az.summary(trace, var_names=["f_latent"], round_to=3)
         print(lat_summ.describe())
@@ -665,6 +708,14 @@ def main() -> None:
         help="Non-centred player-level alpha_p/beta_p (mu + sigma*z). Output files get an '_nc' suffix.",
     )
     parser.add_argument(
+        "--position_effect",
+        type=str,
+        default="none",
+        choices=list(POSITION_EFFECT_MODES),
+        help="Position abbreviation effect on alpha_p/beta_p priors: 'none' (default), "
+             "'fixed' (ZeroSumNormal), or 'random' (non-centred hierarchical Normal).",
+    )
+    parser.add_argument(
         "--random_seed",
         type=int,
         default=None,
@@ -689,6 +740,7 @@ def main() -> None:
         match_pooling=args.match_pooling,
         random_seed=args.random_seed,
         player_noncentered=args.player_noncentered,
+        position_effect=args.position_effect,
     )
 
 

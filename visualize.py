@@ -188,6 +188,27 @@ def _compute_holdout_fatigue_factor(
             baseline_mu, baseline_sigma = 0.0, 1.0
             baseline_nu,  baseline_tau  = 0.0, 0.5
 
+    # Add posterior mean position offset when available in the empirical trace or current trace.
+    if "player_position" in holdout_row.columns and holdout_row["player_position"][0] is not None:
+        pos_label = str(holdout_row["player_position"][0])
+        for src in (emperical_data, trace):
+            if src is None:
+                continue
+            try:
+                da_a = _trace_var(src, "delta_alpha_pos")
+                da_b = _trace_var(src, "delta_beta_pos")
+                if "position" in da_a.coords:
+                    pos_coords = [str(p) for p in da_a.coords["position"].values]
+                else:
+                    pos_coords = list(model_inputs.get("position_uniques", []))
+                if pos_label in pos_coords:
+                    p_idx = pos_coords.index(pos_label)
+                    baseline_mu += float(da_a.values[..., p_idx].mean())
+                    baseline_nu += float(da_b.values[..., p_idx].mean())
+                    break
+            except Exception:
+                continue
+
     baseline_alpha = rng.normal(baseline_mu,   baseline_sigma,   size=S)
     baseline_beta  = rng.normal(baseline_nu,   baseline_tau,     size=S)
     baseline_f     = baseline_alpha + baseline_beta * t   # (S,)
