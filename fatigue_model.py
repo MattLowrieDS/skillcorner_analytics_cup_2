@@ -139,18 +139,22 @@ def build_fatigue_model(
 
         elif match_pooling == "partial":
             # --- Variant B: partial pooling across matches (non-centred) ---
-            # s_mu: between-match SD of the intercept means.
-            #   HalfNormal(0.5): half the between-player scale (1.0); whole matches are
-            #   expected to differ less than individual players. With only 2 matches this
-            #   is largely prior-driven, so it is kept moderately tight.
-            s_mu = pm.HalfNormal("s_mu", sigma=0.5)
-            # z_mu[m]: standardised match intercept offsets (non-centred parameterisation:
-            #   mu_match = s_mu * z_mu avoids the funnel geometry that causes divergences).
-            z_mu = pm.Normal("z_mu", mu=0.0, sigma=1.0, dims="match")
-            # mu_match[m]: match intercept = global mean (fixed at 0) + scaled offset.
-            #   The global intercept mu_0 is fixed at 0 because it is not identifiable
-            #   separately from the per-feature intercepts `lam`.
-            mu_match = pm.Deterministic("mu_match", s_mu * z_mu, dims="match")
+            if n_matches >= 2:
+                # s_mu: between-match SD of the intercept means.
+                #   HalfNormal(0.5): half the between-player scale (1.0); whole matches are
+                #   expected to differ less than individual players. With only 2 matches this
+                #   is largely prior-driven, so it is kept moderately tight.
+                s_mu = pm.HalfNormal("s_mu", sigma=0.5)
+                # z_mu[m]: zero-sum standardised match intercept offsets (non-centred;
+                #   sum-to-zero breaks additive collinearity with per-feature `lam`
+                #   and prevents the s_mu * z_mu global-shift funnel).
+                z_mu = pm.ZeroSumNormal("z_mu", sigma=1.0, dims="match")
+                # mu_match[m]: match intercept = global mean (fixed at 0) + scaled offset.
+                #   The global intercept mu_0 is fixed at 0 because it is not identifiable
+                #   separately from the per-feature intercepts `lam`.
+                mu_match = pm.Deterministic("mu_match", s_mu * z_mu, dims="match")
+            else:
+                mu_match = pm.Deterministic("mu_match", pt.zeros(n_matches), dims="match")
             # nu_0: global (all-match) mean fatigue slope, the headline fatigue effect.
             #   Normal(0, 0.5): identical to Variant A's per-match slope prior, so the
             #   comparison isolates the effect of pooling rather than a prior change.

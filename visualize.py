@@ -16,7 +16,7 @@ root (created if it does not already exist).
 The animation can also be driven as a standalone script::
 
     python visualize.py --minute_start 40 --minute_end 60 --player_id 11897 \
-        --trace_path model_data/fatigue_trace.nc \
+        --trace_path model_data/fatigue_idata_full.nc \
         --feature_parquet .cache/features/1925299_fatigue_features.parquet \
                           .cache/features/1996435_fatigue_features.parquet \
         --output_format mp4
@@ -146,12 +146,12 @@ def _compute_holdout_fatigue_factor(
     baseline_nu,  baseline_tau  = 0.0, 0.5
 
     joint_suffix = "_joint" if joint else ""
-    mode_suffix = f"_{train_mode}" if train_mode != "full" else ""
-    full_pool = ["_joint", ""] if joint else ["", "_joint"]
+    mode_suffix = f"_{train_mode}"
+    full_pool = ["_full_joint", "_full"] if joint else ["_full", "_full_joint"]
     same_mode_other_joint = f"{mode_suffix}{'_joint' if not joint else ''}"
     remaining = [s for s in ("_pose", "_pose_joint",
                              "_tracking", "_tracking_joint",
-                             "", "_joint")]
+                             "_full", "_full_joint")]
     candidates, seen = [], set()
     for s in [f"{mode_suffix}{joint_suffix}", *full_pool, same_mode_other_joint, *remaining]:
         if s not in seen:
@@ -160,7 +160,7 @@ def _compute_holdout_fatigue_factor(
 
     emperical_data = None
     for suffix in candidates:
-        candidate = os.path.join(_ROOT, "model_data", f"fatigue_trace{suffix}.nc")
+        candidate = os.path.join(_ROOT, "model_data", f"fatigue_idata{suffix}.nc")
         if os.path.exists(candidate):
             emperical_data = _load_empirical_trace(candidate)
             if emperical_data is not None:
@@ -1401,7 +1401,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--trace_path", type=str, required=True,
-        help="Path to a fitted fatigue trace NetCDF file (e.g. model_data/fatigue_trace.nc).",
+        help="Path to a fitted fatigue InferenceData NetCDF file (e.g. model_data/fatigue_idata_full.nc).",
     )
     parser.add_argument(
         "--feature_parquet", type=str, nargs="+", required=True,

@@ -26,9 +26,9 @@ unanchored (all φ loadings free — only useful for diagnostics).
 ``--match_pooling {none,partial,complete}`` selects how the match-level
 hyperpriors are pooled across matches (see ``fatigue_model.py``).
 
-Outputs are namespaced per mode (``fatigue_trace_<mode>.nc``,
+Outputs are namespaced per mode (``fatigue_idata_<mode>.nc``,
 ``fatigue_convergence_<mode>.png``, ``fatigue_shift_holdout_<mode>.png``;
-``full`` keeps the unsuffixed names). Model artefacts (traces) live in
+``full`` keeps the unsuffixed figure names). Model artefacts (InferenceData) live in
 ``model_data/``; generated figures live in ``visuals/`` (see ``visualize.py``).
 
 The speed-zone minute columns remain in the feature table but are *not*
@@ -217,7 +217,7 @@ def run_inference(
     joint: bool = False,
     anchor_feature: Optional[str] = "midhip_speed_mean",
     anchor_value: float = -1.0,
-    match_pooling: str = "none",
+    match_pooling: str = "complete",
     player_noncentered: bool = False,
     position_effect: str = "none",
     random_seed: Optional[int] = None,
@@ -402,6 +402,39 @@ TRAIN_MODES: Dict[str, Tuple[List[str], Optional[str], float]] = {
 }
 
 
+def model_file_suffix(
+    train_mode: str = "full",
+    match_pooling: str = "complete",
+    position_effect: str = "random",
+    player_noncentered: bool = False,
+    joint: bool = False,
+) -> str:
+    """Return the canonical filename suffix for ``fatigue_idata*.nc``.
+
+    Always includes ``_{train_mode}`` (and ``_joint`` if ``joint=True``).
+    Options matching their defaults (``match_pooling="complete"``,
+    ``position_effect="random"``, ``player_noncentered=False``) are omitted;
+    non-default options are appended in fixed order:
+    ``_{train_mode}[_joint][_{match_pooling}][_{position_effect}][_{player_noncentered}]``.
+    """
+    parts: List[str] = [f"_{train_mode}"]
+    if joint:
+        parts.append("_joint")
+    if match_pooling != "complete":
+        if match_pooling == "none":
+            parts.append("_nopool")
+        else:
+            parts.append(f"_{match_pooling}")
+    if position_effect != "random":
+        if position_effect == "none":
+            parts.append("_noeffect")
+        else:
+            parts.append(f"_{position_effect}")
+    if player_noncentered:
+        parts.append("_noncenter")
+    return "".join(parts)
+
+
 def run_fatigue_model(
     feature_cols: Optional[List[str]] = None,
     train_mode: str = "full",
@@ -418,10 +451,11 @@ def run_fatigue_model(
     holdout_minute_start: Optional[float] = None,
     holdout_minute_end: Optional[float] = None,
     output_model_diagram: bool = False,
-    match_pooling: str = "none",
-    random_seed: Optional[int] = None,
+    output_convergence_plot: bool = False,
+    match_pooling: str = "complete",
+    nuts_sampling_seed: Optional[int] = None,
     player_noncentered: bool = False,
-    position_effect: str = "none",
+    position_effect: str = "random",
 ) -> str:
     """Load features, hold out one random sample, build the hierarchical
     Bayesian model, run NUTS, persist the InferenceData trace to NetCDF, and generate
@@ -557,18 +591,16 @@ def run_fatigue_model(
     model_inputs = _to_model_inputs(train_df, feature_cols)
 
     mode_suffix = f"_{train_mode}"
-    joint_suffix = "_joint" if joint else ""
-    # "none" keeps the historical file names; pooled variants get a suffix.
-    pooling_suffix = "" if match_pooling == "none" else f"_{match_pooling}"
-    nc_suffix = "_nc" if player_noncentered else ""
-    pos_suffix = "" if position_effect == "none" else f"_pos_{position_effect}"
-    trace_path = os.path.join(
-        model_data_dir,
-        f"fatigue_trace{mode_suffix}{joint_suffix}{pooling_suffix}{nc_suffix}{pos_suffix}.nc",
+    file_suffix = model_file_suffix(
+        train_mode=train_mode,
+        match_pooling=match_pooling,
+        position_effect=position_effect,
+        player_noncentered=player_noncentered,
+        joint=joint,
     )
     idata_path = os.path.join(
         model_data_dir,
-        f"fatigue_idata{mode_suffix}{joint_suffix}_{match_pooling}{nc_suffix}{pos_suffix}.nc",
+        f"fatigue_idata{file_suffix}.nc",
     )
     print(f"[*] Match pooling: {match_pooling}")
     print(f"[*] Position effect: {position_effect}")
@@ -588,7 +620,7 @@ def run_fatigue_model(
         match_pooling=match_pooling,
         player_noncentered=player_noncentered,
         position_effect=position_effect,
-        random_seed=random_seed,
+        random_seed=nuts_sampling_seed,
         return_idata=True,
     )
 
@@ -602,17 +634,16 @@ def run_fatigue_model(
         graph.render(f"pymc_model_diagram{mode_suffix}", directory=model_data_dir, format="png", cleanup=True)
         print(f"[✓] Wrote GraphViz model diagram -> {model_data_dir}/pymc_model_diagram{mode_suffix}.png")
 
-    trace.to_netcdf(trace_path)
-    print(f"[✓] Wrote InferenceData trace -> {trace_path}")
-
-    # Model convergence plot saved to the visuals/ folder.
-    plot_convergence_trace(trace, out_path=f"{model_data_dir}/fatigue_convergence{mode_suffix}.png")
+    # Model convergence plot saved to model_data/.
+    if output_convergence_plot:
+        plot_convergence_trace(trace, out_path=f"{model_data_dir}/fatigue_convergence{mode_suffix}.png")
 
     # Summary of the fatigue slope (primary quantity of interest).
     try:
         print("Summary of beta_p:")
         summary = az.summary(trace, var_names=["beta_p"], round_to=3)
-        print(summary.to_string())
+        # print(summary.to_string())
+        print(summary.describe())
         if position_effect != "none":
             pos_vars = ["delta_alpha_pos", "delta_beta_pos"]
             if position_effect == "random":
@@ -620,9 +651,9 @@ def run_fatigue_model(
             print(f"Summary of position effects ({position_effect}):")
             pos_summary = az.summary(trace, var_names=pos_vars, round_to=3)
             print(pos_summary.to_string())
-        print("Summary of f_latent:")
-        lat_summ = az.summary(trace, var_names=["f_latent"], round_to=3)
-        print(lat_summ.describe())
+        # print("Summary of f_latent:")
+        # lat_summ = az.summary(trace, var_names=["f_latent"], round_to=3)
+        # print(lat_summ.describe())
     except Exception:
         pass
 
@@ -631,7 +662,7 @@ def run_fatigue_model(
     # ------------------------------------------------------------------ #
     plot_fatigue_shift(holdout_row, model_inputs, trace, feature_cols, plot_path, train_mode, joint)
 
-    return trace_path
+    return idata_path
 
 
 def main() -> None:
@@ -696,35 +727,52 @@ def main() -> None:
     parser.add_argument(
         "--match_pooling",
         type=str,
-        default="none",
+        default="complete",
         choices=["none", "partial", "complete"],
-        help="Pooling of match-level hyperpriors: 'none' (independent per match, "
-             "default), 'partial' (shared global distribution) or 'complete' "
-             "(one shared set).",
+        help="Pooling of match-level hyperpriors: 'none' (independent per match), "
+             "'partial' (shared global distribution) or 'complete' "
+             "(one shared set, default).",
     )
     parser.add_argument(
         "--player_noncentered",
         action="store_true",
-        help="Non-centred player-level alpha_p/beta_p (mu + sigma*z). Output files get an '_nc' suffix.",
+        help="Non-centred player-level alpha_p/beta_p (mu + sigma*z). Output files get a '_noncenter' suffix.",
     )
     parser.add_argument(
         "--position_effect",
         type=str,
-        default="none",
+        default="random",
         choices=list(POSITION_EFFECT_MODES),
-        help="Position abbreviation effect on alpha_p/beta_p priors: 'none' (default), "
-             "'fixed' (ZeroSumNormal), or 'random' (non-centred hierarchical Normal).",
+        help="Player position effect on alpha_p/beta_p priors: 'none', 'fixed' (ZeroSumNormal), "
+             "or 'random' (default, non-centred hierarchical Normal).",
     )
     parser.add_argument(
-        "--random_seed",
+        "--nuts_sampling_seed",
         type=int,
         default=None,
         help="Seed for NUTS sampling (None = random).",
     )
     parser.add_argument(
+        "--anchor_feature",
+        type=str,
+        default=None,
+        help="Feature to anchor for sign/scale identification (None = mode default; '' = unanchored).",
+    )
+    parser.add_argument(
+        "--anchor_value",
+        type=float,
+        default=None,
+        help="Value to fix the anchored loading at (None = mode default).",
+    )
+    parser.add_argument(
         "--output_model_diagram",
         action="store_true",
-        help="Outputs a graphviz diagram of the model to a file named 'pymc_model_diagram.png' in the current working directory.",
+        help="Outputs a graphviz diagram of the model to a file named 'pymc_model_diagram.png' in the model_data directory.",
+    )
+    parser.add_argument(
+        "--output_convergence_plot",
+        action="store_true",
+        help="Write the convergence trace plot (fatigue_convergence_<mode>.png) to model_data/.",
     )
     args = parser.parse_args()
 
@@ -737,10 +785,13 @@ def main() -> None:
         holdout_minute_start=args.holdout_minute_start,
         holdout_minute_end=args.holdout_minute_end,
         output_model_diagram=args.output_model_diagram,
+        output_convergence_plot=args.output_convergence_plot,
         match_pooling=args.match_pooling,
-        random_seed=args.random_seed,
+        nuts_sampling_seed=args.nuts_sampling_seed,
         player_noncentered=args.player_noncentered,
         position_effect=args.position_effect,
+        anchor_feature=args.anchor_feature,
+        anchor_value=args.anchor_value,
     )
 
 
