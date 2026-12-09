@@ -822,7 +822,7 @@ def _draw_fatigue_shift(
     player_id  = holdout_row["player_id"][0]
     event_sub  = holdout_row["event_subtype"][0] if "event_subtype" in holdout_row.columns else "N/A"
     minute_val = holdout_row["minute_start"][0] if "minute_start" in holdout_row.columns else None
-    minute_str = f"min {minute_val:.0f}" if minute_val is not None else "mid-match"
+    minute_str = f"{minute_val:.0f}" if minute_val is not None else "N/A"
 
     # ---- Posterior phi samples ----
     def _flat(da) -> np.ndarray:
@@ -888,11 +888,7 @@ def _draw_fatigue_shift(
     ax_kde.axvline(np.median(baseline_f), color=_NEUTRAL_COL, lw=1.2, ls="--", alpha=0.7)
     ax_kde.axvline(np.median(event_f),    color=event_col,    lw=1.2, ls="--", alpha=0.7)
 
-    ax_kde.set_title(
-        f"Fatigue Distribution Shift\n"
-        f"Player {player_id} · {event_sub} · {minute_str}",
-        fontsize=10, pad=10,
-    )
+    ax_kde.set_title("Posterior Fatigue Distribution Median Shift", fontsize=10, pad=10)
     ax_kde.set_xlabel("Latent Fatigue (std. units)", fontsize=10)
     ax_kde.set_ylabel("Posterior Density", fontsize=10)
     ax_kde.yaxis.grid(True, color=_GRID_COL, lw=0.6)
@@ -902,11 +898,12 @@ def _draw_fatigue_shift(
             Line2D([0], [0], color=_NEUTRAL_COL, lw=2, label="Global baseline prior"),
             Line2D([0], [0], color=event_col,   lw=2, label="Event-adjusted"),
         ],
-        fontsize=9, facecolor="#21262d", edgecolor="#30363d", labelcolor=_TEXT_COL,
+        loc="upper left", fontsize=9, facecolor="#21262d", edgecolor="#30363d",
+        labelcolor=_TEXT_COL,
     )
     ax_kde.text(
         0.97, 0.97,
-        f"Median shift: {shift:+.3f}\n{direction}\n({shift_pct:.1f}%)",
+        f"Median shift: {shift:+.3f}\n{direction}",
         transform=ax_kde.transAxes, ha="right", va="top", fontsize=9,
         color=_TITLE_COL,
         bbox=dict(boxstyle="round,pad=0.4", facecolor="#21262d", edgecolor="#30363d", alpha=0.9),
@@ -944,7 +941,6 @@ def _draw_fatigue_shift(
 
     ax_feat.set_xticks(x_pos)
     ax_feat.set_xticklabels(short_labels, fontsize=7, ha="right", rotation=45)
-    ax_feat.set_xlabel("Feature", fontsize=10)
     ax_feat.set_ylabel("Standardised Feature Value (z)", fontsize=10)
     ax_feat.set_title("Feature z-scores & Factor Loadings φ", fontsize=10, pad=10)
     ax_feat.yaxis.grid(True, color=_GRID_COL, lw=0.6)
@@ -1003,8 +999,12 @@ def _draw_fatigue_shift(
     # ==================================================================
     # Super-title
     # ==================================================================
+    default_suptitle = (
+        f"Fatigue Model Inference - Player: {player_id} | Event: {event_sub} | "
+        f"Match Minute: {minute_str}"
+    )
     fig.suptitle(
-        suptitle_text or _DEFAULT_SUPTITLE,
+        suptitle_text or default_suptitle,
         fontsize=13, color=_TITLE_COL, y=suptitle_y, fontweight="bold",
     )
 
@@ -1029,10 +1029,10 @@ def plot_fatigue_shift(
       Error bars reflect φ uncertainty (φ_std × |z|).
 
     If ``out_path`` is None, the figure is saved to
-    ``<repo root>/visuals/fatigue_shift_holdout<mode>.png`` (created if missing).
+    ``<repo root>/visuals/fatigue_shift_holdout_<mode>.png`` (created if missing).
     """
     if out_path is None:
-        mode_suffix = f"_{train_mode}" if train_mode != "full" else ""
+        mode_suffix = f"_{train_mode}"
         out_path = _visuals_path(f"fatigue_shift_holdout{mode_suffix}.png")
 
     fig, ax_kde, ax_feat, ax_cont, ax2 = _build_fatigue_shift_figure()
