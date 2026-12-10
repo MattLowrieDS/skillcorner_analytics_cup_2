@@ -13,13 +13,17 @@ workload parquet built by ``tracking_workload.py`` (in metres). Only the two
 needed columns are read and each player's maximum cumulative value is used,
 since that series is monotonically non-decreasing; this avoids building the
 six dense per-frame workload tables that this script never uses.
+
+Goalkeepers (position ``GK``) are left out of the tables by default; pass
+``--include_gk`` on the command line to keep them.
 """
 
+import argparse
 import json
 import sys
 from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 import polars as pl
 from tabulate import tabulate
@@ -146,8 +150,12 @@ def build_rows(
     match: Dict[str, Any],
     event_counts: Counter,
     distance_lookup: Dict[int, float],
+    include_gk: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Build the table rows, sorted by team (home first) then participation."""
+    """Build the table rows, sorted by team (home first) then participation.
+
+    Players whose position is ``GK`` are skipped unless ``include_gk`` is set.
+    """
     full_time_minute = match_end_minute(match)
     home_team_id = match["home_team"]["id"]
     team_names = {
@@ -157,6 +165,9 @@ def build_rows(
     rows: List[tuple] = []
 
     for player in match["players"]:
+        position = player["player_role"]["acronym"]
+        if position == "GK" and not include_gk:
+            continue
         status = classify(player)
         starting_minute = parse_clock(player["start_time"])
         ending_minute = parse_clock(player["end_time"])
@@ -171,7 +182,7 @@ def build_rows(
                 {
                     "player_id": player["id"],
                     "player_name": player["short_name"],
-                    "position": player["player_role"]["acronym"],
+                    "position": position,
                     "team": team_names[player["team_id"]],
                     "starting_minute": starting_minute,
                     "ending_minute": ending_minute,
@@ -193,7 +204,20 @@ def build_rows(
     return [row for _, row in rows]
 
 
-def main() -> None:
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Print a roster table for each SkillCorner Open Data match."
+    )
+    parser.add_argument(
+        "--include_gk",
+        action="store_true",
+        help="Include goalkeepers (GK) in the roster tables (default: excluded).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    args = parse_args(argv)
     for match_id in MATCH_IDS:
         match_dir = MATCHES_DIR / match_id
         with (match_dir / f"{match_id}_match.json").open() as handle:
@@ -201,7 +225,9 @@ def main() -> None:
 
         event_counts = count_off_ball_runs(match_dir / f"{match_id}_dynamic_events.csv")
         distance_lookup = get_final_distances(match_id)
-        rows = build_rows(match, event_counts, distance_lookup)
+        rows = build_rows(
+            match, event_counts, distance_lookup, include_gk=args.include_gk
+        )
 
         home = match["home_team"]["short_name"]
         away = match["away_team"]["short_name"]
