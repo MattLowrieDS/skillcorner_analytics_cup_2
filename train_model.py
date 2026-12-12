@@ -435,6 +435,72 @@ def model_file_suffix(
     return "".join(parts)
 
 
+def _select_holdout_row(
+    df: pl.DataFrame,
+    *,
+    holdout_seed: Optional[int] = None,
+    holdout_minute_start: Optional[float] = None,
+    holdout_minute_end: Optional[float] = None,
+    holdout_player_id: Optional[int] = None,
+) -> Tuple[pl.DataFrame, pl.DataFrame, int]:
+    """Filter candidate rows by player/minute constraints and hold out one random row.
+
+    Returns ``(holdout_row, train_df, holdout_pos)`` where ``holdout_row`` is a
+    1-row DataFrame and ``train_df`` has the held-out row excluded.
+    """
+    rng = np.random.default_rng(holdout_seed)
+    candidate_df: pl.DataFrame = df
+
+    if holdout_player_id is not None:
+        if "player_id" not in df.columns:
+            raise ValueError(
+                "--holdout_player_id requires a player_id column in the feature table."
+            )
+        candidate_df = candidate_df.filter(pl.col("player_id") == int(holdout_player_id))
+        if candidate_df.is_empty():
+            raise ValueError(
+                f"No feature rows with player_id={holdout_player_id}; "
+                "cannot select a holdout row."
+            )
+
+    if holdout_minute_start is not None or holdout_minute_end is not None:
+        if "minute_start" not in df.columns:
+            raise ValueError(
+                "--holdout_minute_start/--holdout_minute_end require a "
+                "minute_start column in the feature table."
+            )
+        lo = (
+            float(holdout_minute_start)
+            if holdout_minute_start is not None
+            else float("-inf")
+        )
+        hi = (
+            float(holdout_minute_end)
+            if holdout_minute_end is not None
+            else float("inf")
+        )
+        candidate_df = candidate_df.filter(
+            (pl.col("minute_start") >= lo) & (pl.col("minute_start") <= hi)
+        )
+        if candidate_df.is_empty():
+            player_ctx = (
+                f" and player_id={holdout_player_id}"
+                if holdout_player_id is not None
+                else ""
+            )
+            raise ValueError(
+                f"No feature rows with minute_start in [{lo}, {hi}]{player_ctx}; "
+                "cannot select a holdout row."
+            )
+
+    holdout_pos = int(rng.integers(0, len(candidate_df)))
+    holdout_row: pl.DataFrame = candidate_df[holdout_pos]
+    train_df: pl.DataFrame = df.filter(
+        pl.col("__i__") != holdout_row["__i__"][0]
+    ).drop("__i__")
+    return holdout_row, train_df, holdout_pos
+
+
 def run_fatigue_model(
     feature_cols: Optional[List[str]] = None,
     train_mode: str = "full",
@@ -450,6 +516,7 @@ def run_fatigue_model(
     plot_path: Optional[str] = None,
     holdout_minute_start: Optional[float] = None,
     holdout_minute_end: Optional[float] = None,
+    holdout_player_id: Optional[int] = None,
     output_model_diagram: bool = False,
     output_convergence_plot: bool = False,
     match_pooling: str = "complete",
@@ -488,6 +555,8 @@ def run_fatigue_model(
             may occur at. If only this is set, minute must be <= end.
             If both are unset, the holdout row is chosen uniformly at random as
             before.
+        holdout_player_id: Optional player_id to restrict holdout event
+            selection to. Composes with holdout_minute_start/holdout_minute_end.
     """
     # ---- Resolve train mode ----
     if train_mode not in TRAIN_MODES:
@@ -541,40 +610,13 @@ def run_fatigue_model(
     # ------------------------------------------------------------------ #
     # 2. Hold out ONE random event row                                    #
     # ------------------------------------------------------------------ #
-    rng = np.random.default_rng(holdout_seed)
-
-    # Optional minute-range filter for the holdout row.
-    candidate_df: pl.DataFrame = df
-    if holdout_minute_start is not None or holdout_minute_end is not None:
-        if "minute_start" not in df.columns:
-            raise ValueError(
-                "--holdout_minute_start/--holdout_minute_end require a "
-                "minute_start column in the feature table."
-            )
-        lo = (
-            float(holdout_minute_start)
-            if holdout_minute_start is not None
-            else float("-inf")
-        )
-        hi = (
-            float(holdout_minute_end)
-            if holdout_minute_end is not None
-            else float("inf")
-        )
-        candidate_df = df.filter(
-            (pl.col("minute_start") >= lo) & (pl.col("minute_start") <= hi)
-        )
-        if candidate_df.is_empty():
-            raise ValueError(
-                f"No feature rows with minute_start in [{lo}, {hi}]; "
-                "cannot select a holdout row."
-            )
-
-    holdout_pos = int(rng.integers(0, len(candidate_df)))
-    holdout_row: pl.DataFrame = candidate_df[holdout_pos]  # 1-row DataFrame
-    train_df: pl.DataFrame = df.filter(
-        pl.col("__i__") != holdout_row["__i__"][0]
-    ).drop("__i__")
+    holdout_row, train_df, holdout_pos = _select_holdout_row(
+        df,
+        holdout_seed=holdout_seed,
+        holdout_minute_start=holdout_minute_start,
+        holdout_minute_end=holdout_minute_end,
+        holdout_player_id=holdout_player_id,
+    )
 
     print(
         f"[*] Held out row {holdout_pos}: "
@@ -644,13 +686,6 @@ def run_fatigue_model(
         summary = az.summary(trace, var_names=["beta_p"], round_to=3)
         # print(summary.to_string())
         print(summary.describe())
-        if position_effect != "none":
-            pos_vars = ["delta_alpha_pos", "delta_beta_pos"]
-            if position_effect == "random":
-                pos_vars.extend(["sigma_pos_alpha", "sigma_pos_beta"])
-            print(f"Summary of position effects ({position_effect}):")
-            pos_summary = az.summary(trace, var_names=pos_vars, round_to=3)
-            print(pos_summary.to_string())
         # print("Summary of f_latent:")
         # lat_summ = az.summary(trace, var_names=["f_latent"], round_to=3)
         # print(lat_summ.describe())
@@ -696,6 +731,13 @@ def main() -> None:
         default=None,
         help="Latest match minute (inclusive) the holdout event may occur at. "
         "If only this is set, minute must be <= end.",
+    )
+    parser.add_argument(
+        "--holdout_player_id",
+        type=int,
+        default=None,
+        help="Restrict holdout event selection to this player_id "
+        "(composable with --holdout_minute_*).",
     )
     parser.add_argument(
         "--draws",
@@ -784,6 +826,7 @@ def main() -> None:
         holdout_seed=args.holdout_seed,
         holdout_minute_start=args.holdout_minute_start,
         holdout_minute_end=args.holdout_minute_end,
+        holdout_player_id=args.holdout_player_id,
         output_model_diagram=args.output_model_diagram,
         output_convergence_plot=args.output_convergence_plot,
         match_pooling=args.match_pooling,
