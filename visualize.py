@@ -25,8 +25,11 @@ The animation can also be driven as a standalone script::
 from __future__ import annotations
 
 import argparse
+import json
 import os
-from typing import Any, Dict, List, Optional, Tuple
+import sys
+import time
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import matplotlib
 import numpy as np
@@ -260,16 +263,20 @@ def _style_ax(ax) -> None:
         spine.set_edgecolor("#30363d")
 
 
-def _build_fatigue_shift_figure(include_speed_panel: bool = False):
+def _build_fatigue_shift_figure(
+    include_speed_panel: bool = False,
+    n_timeline_axes: int = 1,
+):
     """Create the figure/axes used by the static and animated plots.
 
     When ``include_speed_panel`` is False (default for static plot), returns
     ``(fig, ax_kde, ax_feat, ax_cont, ax2)`` (size 24x6).
 
     When ``include_speed_panel`` is True (for animations), returns
-    ``(fig, ax_speed, ax_speed_right, ax_kde, ax_feat, ax_cont, ax2)`` (size 24x10), with
-    ``ax_speed`` (and twinned ``ax_speed_right``) occupying the top row and
-    the 3 fatigue-shift panels on the bottom.
+    ``(fig, timeline_axes, ax_kde, ax_feat, ax_cont, ax2)`` (size 24x10), where
+    ``timeline_axes`` is a list of ``max(1, n_timeline_axes)`` axes sharing the
+    top panel's x-axis (base axis + ``twinx()`` axes stacked on the left), and
+    the 3 fatigue-shift panels occupy the bottom row.
     """
     if not include_speed_panel:
         fig = plt.figure(figsize=(24, 6), facecolor=_BG_FIG)
@@ -289,8 +296,9 @@ def _build_fatigue_shift_figure(include_speed_panel: bool = False):
     gs_main = gridspec.GridSpec(
         2, 1, figure=fig, height_ratios=[1.0, 2.3], hspace=0.35
     )
-    ax_speed = fig.add_subplot(gs_main[0])
-    ax_speed_right = ax_speed.twinx()
+    ax_base = fig.add_subplot(gs_main[0])
+    extra_count = max(0, int(n_timeline_axes) - 1)
+    timeline_axes = [ax_base] + [ax_base.twinx() for _ in range(extra_count)]
 
     gs_bottom = gridspec.GridSpecFromSubplotSpec(
         1, 2, subplot_spec=gs_main[1], wspace=0.35, width_ratios=[2.4, 1.0]
@@ -304,7 +312,7 @@ def _build_fatigue_shift_figure(include_speed_panel: bool = False):
     ax_cont = fig.add_subplot(gs_bottom[1])
     ax2 = ax_feat.twinx()
 
-    return fig, ax_speed, ax_speed_right, ax_kde, ax_feat, ax_cont, ax2
+    return fig, timeline_axes, ax_kde, ax_feat, ax_cont, ax2
 
 
 def compute_metabolic_power(
@@ -361,6 +369,15 @@ def compute_metabolic_power(
     }
 
 
+def _select_workload_columns(lf: pl.LazyFrame) -> List[str]:
+    """Return available workload columns needed by ``_load_player_workload_metrics``."""
+    base_cols = ["frame", "period", "speed_mps", "accel_mps2"]
+    schema_names = set(lf.collect_schema().names())
+    if "cum_total_distance_m" in schema_names:
+        base_cols.append("cum_total_distance_m")
+    return base_cols
+
+
 def _load_player_workload_metrics(
     match_id: Optional[str],
     player_id: int,
@@ -370,14 +387,16 @@ def _load_player_workload_metrics(
     candidate_rows: Optional[pl.DataFrame] = None,
 ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
     """Extract and compute minute-by-minute workload metrics for a player:
-    - Speed (5-min rolling average, m/s)
+    - Speed (rolling average, m/s)
     - Acceleration (mean absolute acceleration |a|, m/s^2)
     - Metabolic Power (mean metabolic power, W/kg)
+    - Cumulative Distance (metres)
 
     Returns ``(minutes, metrics_dict)`` where ``metrics_dict`` contains:
       - ``"speed"``: 1D array of rolling-average speed (m/s)
       - ``"accel"``: 1D array of mean |accel| (m/s^2)
       - ``"metabolic_power"``: 1D array of mean metabolic power (W/kg)
+      - ``"cumulative_distance"``: 1D array of cumulative distance (m)
     """
     df_data: Optional[pl.DataFrame] = None
 
@@ -385,8 +404,9 @@ def _load_player_workload_metrics(
     if tracking_path and os.path.exists(tracking_path):
         if tracking_path.endswith(".parquet"):
             try:
-                cols = ["frame", "period", "speed_mps", "accel_mps2"]
-                df_data = pl.scan_parquet(tracking_path).filter(
+                lf = pl.scan_parquet(tracking_path)
+                cols = _select_workload_columns(lf)
+                df_data = lf.filter(
                     pl.col("player_id") == player_id
                 ).select(cols).collect()
             except Exception as exc:
@@ -395,9 +415,12 @@ def _load_player_workload_metrics(
             try:
                 m_id = match_id or "unknown"
                 wl_df = compute_match_workload(tracking_path, m_id)
-                df_data = wl_df.filter(pl.col("player_id") == player_id).select(
-                    ["frame", "period", "speed_mps", "accel_mps2"]
-                )
+                cols = [
+                    c
+                    for c in ["frame", "period", "speed_mps", "accel_mps2", "cum_total_distance_m"]
+                    if c in wl_df.columns
+                ]
+                df_data = wl_df.filter(pl.col("player_id") == player_id).select(cols)
             except Exception as exc:
                 print(f"[!] Could not compute workload from {tracking_path}: {exc}")
 
@@ -406,9 +429,11 @@ def _load_player_workload_metrics(
         cache_path = os.path.join(root_dir, ".cache", "workload", f"{match_id}_workload.parquet")
         if os.path.exists(cache_path):
             try:
-                df_data = pl.scan_parquet(cache_path).filter(
+                lf = pl.scan_parquet(cache_path)
+                cols = _select_workload_columns(lf)
+                df_data = lf.filter(
                     pl.col("player_id") == player_id
-                ).select(["frame", "period", "speed_mps", "accel_mps2"]).collect()
+                ).select(cols).collect()
             except Exception as exc:
                 print(f"[!] Could not load cached workload {cache_path}: {exc}")
 
@@ -422,17 +447,21 @@ def _load_player_workload_metrics(
                 tables = get_or_build_workload_tables(match_id, root_dir)
                 arr_sp = tables.get("speed", {}).get(player_id)
                 arr_ac = tables.get("accel", {}).get(player_id)
+                arr_dist = tables.get("distance", {}).get(player_id)
                 if arr_sp is not None and arr_ac is not None:
-                    df_data = pl.DataFrame({
+                    data_dict: Dict[str, Any] = {
                         "frame": np.arange(len(arr_sp), dtype=np.int64),
                         "period": np.where(np.arange(len(arr_sp)) < 30250, 1, 2),
                         "speed_mps": arr_sp,
                         "accel_mps2": arr_ac,
-                    })
+                    }
+                    if arr_dist is not None and len(arr_dist) == len(arr_sp):
+                        data_dict["cum_total_distance_m"] = arr_dist
+                    df_data = pl.DataFrame(data_dict)
             except Exception as exc:
                 print(f"[!] Could not compute workload tables for match {match_id}: {exc}")
 
-    # Process extracted frame/period/speed/accel data
+    # Process extracted frame/period/speed/accel/distance data
     if df_data is not None and not df_data.is_empty():
         sp_raw = df_data["speed_mps"].to_numpy().astype(np.float64)
         ac_raw = df_data["accel_mps2"].to_numpy().astype(np.float64)
@@ -458,20 +487,34 @@ def _load_player_workload_metrics(
         df_calc = df_calc.with_columns(
             pl.col("minute").floor().cast(pl.Int64).alias("minute_bucket")
         )
-        min_agg = df_calc.group_by("minute_bucket").agg([
+        aggs = [
             pl.col("speed_mps").filter(pl.col("speed_mps").is_not_nan()).mean().alias("speed_mean_mps"),
             pl.col("accel_mps2").abs().filter(pl.col("accel_mps2").is_not_nan()).mean().alias("accel_mean_mps2"),
             pl.col("metabolic_power").filter(pl.col("metabolic_power").is_not_nan()).mean().alias("metabolic_power_mean_wkg"),
-        ]).sort("minute_bucket")
+        ]
+        has_cum_dist = "cum_total_distance_m" in df_calc.columns
+        if has_cum_dist:
+            aggs.append(
+                pl.col("cum_total_distance_m")
+                .filter(pl.col("cum_total_distance_m").is_not_nan())
+                .max()
+                .alias("cum_distance_m")
+            )
+        min_agg = df_calc.group_by("minute_bucket").agg(aggs).sort("minute_bucket")
 
         max_m = int(max(95, min_agg["minute_bucket"].max() if not min_agg.is_empty() else 95))
         full_mins = pl.DataFrame({"minute_bucket": np.arange(0, max_m + 1, dtype=np.int64)})
         merged = full_mins.join(min_agg, on="minute_bucket", how="left")
-        merged = merged.with_columns([
+        fill_exprs = [
             pl.col("speed_mean_mps").interpolate().fill_null(strategy="forward").fill_null(strategy="backward").fill_null(0.0),
             pl.col("accel_mean_mps2").interpolate().fill_null(strategy="forward").fill_null(strategy="backward").fill_null(0.0),
             pl.col("metabolic_power_mean_wkg").interpolate().fill_null(strategy="forward").fill_null(strategy="backward").fill_null(0.0),
-        ])
+        ]
+        if has_cum_dist:
+            fill_exprs.append(
+                pl.col("cum_distance_m").interpolate().fill_null(strategy="forward").fill_null(0.0)
+            )
+        merged = merged.with_columns(fill_exprs)
 
         win = max(1, int(rolling_window_min))
         merged = merged.with_columns(
@@ -483,10 +526,17 @@ def _load_player_workload_metrics(
         )
 
         minutes = merged["minute_bucket"].to_numpy().astype(np.float64)
+        speed_arr = merged["rolling_speed_mean_mps"].to_numpy().astype(np.float64)
+        cum_dist_arr = (
+            merged["cum_distance_m"].to_numpy().astype(np.float64)
+            if has_cum_dist
+            else np.cumsum(merged["speed_mean_mps"].to_numpy().astype(np.float64) * 60.0)
+        )
         metrics = {
-            "speed": merged["rolling_speed_mean_mps"].to_numpy().astype(np.float64),
+            "speed": speed_arr,
             "accel": merged["accel_mean_mps2"].to_numpy().astype(np.float64),
             "metabolic_power": merged["metabolic_power_mean_wkg"].to_numpy().astype(np.float64),
+            "cumulative_distance": cum_dist_arr,
         }
         return minutes, metrics
 
@@ -515,10 +565,16 @@ def _load_player_workload_metrics(
             kernel = np.ones(win) / win
             roll_sp = np.convolve(sp, kernel, mode="same")
             mp_res = compute_metabolic_power(speed=roll_sp, accel=ac)
+            if "cum_total_distance_m" in p_rows.columns:
+                ev_dist = p_rows["cum_total_distance_m"].to_numpy().astype(float)
+                cum_dist = np.interp(mins, ev_m, ev_dist, left=0.0, right=float(ev_dist[-1]))
+            else:
+                cum_dist = np.cumsum(sp * 60.0)
             return mins, {
                 "speed": roll_sp,
                 "accel": ac,
                 "metabolic_power": mp_res["metabolic_power"],
+                "cumulative_distance": cum_dist,
             }
 
     mins = np.arange(0, max_m + 1, dtype=np.float64)
@@ -526,6 +582,7 @@ def _load_player_workload_metrics(
         "speed": np.full(len(mins), 2.5),
         "accel": np.full(len(mins), 0.7),
         "metabolic_power": np.full(len(mins), 10.0),
+        "cumulative_distance": np.cumsum(np.full(len(mins), 2.5 * 60.0)),
     }
 
 
@@ -544,27 +601,217 @@ def _load_player_rolling_speed(
     return minutes, metrics["speed"], metrics["speed"]
 
 
+_TIMELINE_METRIC_SPECS: Dict[str, Dict[str, Any]] = {
+    "metabolic_power": {
+        "short_name": "Metabolic Power",
+        "ylabel": "Metabolic Power (W/kg)",
+        "color": "#bc8cff",
+        "lw": 2.0,
+        "ls": "-",
+        "default_max": 20.0,
+        "fill_alpha": 0.15,
+        "title": "Match Metabolic Power Profile (di Prampero / Osgnach W/kg)",
+    },
+    "speed": {
+        "short_name": "Speed",
+        "ylabel": "Speed (m/s)",
+        "color": _BASELINE_COL,
+        "lw": 2.2,
+        "ls": "-",
+        "default_max": 5.0,
+        "fill_alpha": 0.15,
+        "title": "Match Speed Profile ({rolling_window_min}-min Rolling Average)",
+    },
+    "accel": {
+        "short_name": "Mean |Accel|",
+        "ylabel": "Acceleration (m/s²)",
+        "color": "#3fb950",
+        "lw": 1.8,
+        "ls": "-",
+        "default_max": 2.0,
+        "fill_alpha": 0.15,
+        "title": "Match Acceleration Profile (Mean |a| per minute)",
+    },
+    "cumulative_distance": {
+        "short_name": "Cumulative Distance",
+        "ylabel": "Cumulative Distance (m)",
+        "color": "#39c5cf",
+        "lw": 2.0,
+        "ls": "-",
+        "default_max": 10000.0,
+        "fill_alpha": 0.15,
+        "title": "Match Cumulative Distance Profile (m)",
+    },
+}
+
+
+def _parse_timeline_metrics(
+    timeline_metrics: Union[str, Sequence[str]],
+) -> Tuple[str, ...]:
+    """Parse and validate a comma-separated string or sequence of timeline metric names."""
+    if isinstance(timeline_metrics, str):
+        raw_items = timeline_metrics.split(",")
+    else:
+        raw_items = list(timeline_metrics)
+
+    parsed: List[str] = []
+    for item in raw_items:
+        name = str(item).strip()
+        if not name:
+            continue
+        if name not in _TIMELINE_METRIC_SPECS:
+            valid = ", ".join(_TIMELINE_METRIC_SPECS.keys())
+            raise ValueError(
+                f"Unknown timeline metric {name!r}. Valid choices: {valid}."
+            )
+        if name not in parsed:
+            parsed.append(name)
+
+    if not parsed:
+        valid = ", ".join(_TIMELINE_METRIC_SPECS.keys())
+        raise ValueError(f"At least one timeline metric is required ({valid}).")
+
+    return tuple(parsed)
+
+
+def _timeline_metric_label(metric_name: str, rolling_window_min: int) -> str:
+    """Return legend label for a timeline metric."""
+    if metric_name == "speed":
+        return f"Speed ({rolling_window_min}-min Rolling Avg)"
+    if metric_name == "accel":
+        return "Mean |Acceleration| (m/s²)"
+    if metric_name == "cumulative_distance":
+        return "Cumulative Distance (m)"
+    return "Metabolic Power (W/kg)"
+
+
+def _load_match_player_metadata(
+    match_id: Optional[str],
+    player_id: Optional[int],
+    root_dir: str = _ROOT,
+) -> Dict[str, Any]:
+    """Load player short name, position acronym, team short names, and score from ``<match_id>_match.json``."""
+    info: Dict[str, Any] = {
+        "player_short_name": f"#{player_id}" if player_id is not None else "Unknown",
+        "player_position_acronym": None,
+        "player_team_short_name": None,
+        "home_team_short_name": None,
+        "away_team_short_name": None,
+        "home_team_score": None,
+        "away_team_score": None,
+    }
+    if not match_id:
+        return info
+
+    match_path = os.path.join(
+        root_dir, "opendata", "data", "matches", str(match_id), f"{match_id}_match.json"
+    )
+    if not os.path.exists(match_path):
+        return info
+
+    try:
+        with open(match_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return info
+
+    home = data.get("home_team") or {}
+    away = data.get("away_team") or {}
+    home_short = home.get("short_name") or home.get("name")
+    away_short = away.get("short_name") or away.get("name")
+    info["home_team_short_name"] = home_short
+    info["away_team_short_name"] = away_short
+    info["home_team_score"] = data.get("home_team_score")
+    info["away_team_score"] = data.get("away_team_score")
+
+    team_by_id = {}
+    if home.get("id") is not None and home_short:
+        team_by_id[home["id"]] = home_short
+    if away.get("id") is not None and away_short:
+        team_by_id[away["id"]] = away_short
+
+    if player_id is not None:
+        for p in data.get("players") or []:
+            if p.get("id") == player_id:
+                short_name = p.get("short_name")
+                if short_name:
+                    info["player_short_name"] = short_name
+                role = p.get("player_role") or {}
+                info["player_position_acronym"] = role.get("acronym")
+                info["player_team_short_name"] = team_by_id.get(p.get("team_id"))
+                break
+
+    return info
+
+
+def _format_animation_headline(
+    match_id: Optional[str],
+    player_id: Optional[int],
+    meta: Dict[str, Any],
+) -> str:
+    """Format the top-level animation suptitle from match/player metadata."""
+    p_name = meta.get("player_short_name") or (
+        f"#{player_id}" if player_id is not None else "Unknown"
+    )
+    p_id_str = str(player_id) if player_id is not None else "N/A"
+    player_parts = [f"Player: {p_name} ({p_id_str})"]
+    if meta.get("player_position_acronym"):
+        player_parts.append(str(meta["player_position_acronym"]))
+    if meta.get("player_team_short_name"):
+        player_parts.append(str(meta["player_team_short_name"]))
+    player_part = ", ".join(player_parts)
+
+    m_id_str = str(match_id) if match_id else "N/A"
+    match_part = f"Match: {m_id_str}"
+
+    home_short = meta.get("home_team_short_name")
+    away_short = meta.get("away_team_short_name")
+    home_score = meta.get("home_team_score")
+    away_score = meta.get("away_team_score")
+
+    if (
+        home_short is not None
+        and away_short is not None
+        and home_score is not None
+        and away_score is not None
+    ):
+        return (
+            f"{player_part} | {match_part} | "
+            f"{home_short} {home_score}\u2014{away_score} {away_short}"
+        )
+    return f"{player_part} | {match_part}"
+
+
 def _draw_top_workload_panel(
-    ax_speed,
-    ax_speed_right,
+    timeline_axes: Union[Any, Sequence[Any]],
     minutes: np.ndarray,
     metrics: Dict[str, np.ndarray],
-    top_metric: str,
-    current_minute: float,
-    event_minutes: np.ndarray,
+    timeline_metrics: Union[str, Sequence[str]] = ("metabolic_power", "cumulative_distance"),
+    current_minute: float = 0.0,
+    event_minutes: np.ndarray = np.array([]),
     window_range: Optional[Tuple[float, float]] = None,
     player_id: Optional[int] = None,
     rolling_window_min: int = 1,
+    title_override: Optional[str] = None,
 ) -> None:
     """Draw the top animated match-minute workload panel.
 
-    Supports plotting:
-      - ``"all"``: Overlays speed (rolling avg), acceleration (|a|), and metabolic power (W/kg on right axis).
-      - ``"speed"``: Only plots speed with its rolling window.
-      - ``"accel"``: Only plots per-minute mean acceleration.
-      - ``"metabolic_power"``: Only plots per-minute metabolic power.
+    Each selected metric in ``timeline_metrics`` is plotted on its own y-axis,
+    with all y-axes stacked outward on the left side via ``twinx()``.
     """
-    _style_ax(ax_speed)
+    parsed_metrics = _parse_timeline_metrics(timeline_metrics)
+    axes_list = (
+        list(timeline_axes)
+        if isinstance(timeline_axes, (list, tuple))
+        else [timeline_axes]
+    )
+    if len(axes_list) < len(parsed_metrics):
+        raise ValueError(
+            f"Expected at least {len(parsed_metrics)} timeline axes, got {len(axes_list)}."
+        )
+
+    ax_base = axes_list[0]
+    _style_ax(ax_base)
     x_max = max(95.0, float(np.nanmax(minutes)) if len(minutes) else 95.0)
 
     # Half-time marker at minute 45 when it falls within the visible window
@@ -574,137 +821,73 @@ def _draw_top_workload_panel(
         ht_lo = float(np.nanmin(minutes)) if len(minutes) else 0.0
         ht_hi = float(np.nanmax(minutes)) if len(minutes) else x_max
     if ht_lo <= 45.0 <= ht_hi:
-        ax_speed.axvline(
+        ax_base.axvline(
             45.0, color="#8b949e", lw=1.0, ls=":", alpha=0.75, zorder=2,
             label="Half Time",
         )
 
     p_str = f"Player {player_id} · " if player_id is not None else ""
+    multi_axis = len(parsed_metrics) > 1
+    primary_y = np.array([])
 
-    if top_metric == "speed":
-        if ax_speed_right is not None:
-            ax_speed_right.set_visible(False)
-        y = metrics["speed"]
-        ax_speed.plot(
-            minutes, y, color=_BASELINE_COL, lw=2.2, zorder=3,
-            label=f"Speed ({rolling_window_min}-min Rolling Avg)",
-        )
-        ax_speed.fill_between(minutes, 0, y, color=_BASELINE_COL, alpha=0.15, zorder=2)
-        ax_speed.set_ylabel("Speed (m/s)", fontsize=10)
-        max_y = float(np.nanmax(y)) if len(y) else 5.0
-        ax_speed.set_ylim(0, max_y * 1.25)
-        ax_speed.set_title(
-            f"{p_str}Match Speed Profile ({rolling_window_min}-min Rolling Average)",
-            fontsize=11, pad=8,
-        )
-        primary_y = y
-
-    elif top_metric == "accel":
-        if ax_speed_right is not None:
-            ax_speed_right.set_visible(False)
-        y = metrics["accel"]
-        ax_speed.plot(
-            minutes, y, color="#3fb950", lw=2.0, zorder=3,
-            label="Mean |Acceleration| (m/s²)",
-        )
-        ax_speed.fill_between(minutes, 0, y, color="#3fb950", alpha=0.15, zorder=2)
-        ax_speed.set_ylabel("Acceleration (m/s²)", fontsize=10)
-        max_y = float(np.nanmax(y)) if len(y) else 2.0
-        ax_speed.set_ylim(0, max_y * 1.25)
-        ax_speed.set_title(
-            f"{p_str}Match Acceleration Profile (Mean |a| per minute)",
-            fontsize=11, pad=8,
-        )
-        primary_y = y
-
-    elif top_metric == "metabolic_power":
-        y = metrics["metabolic_power"]
-        max_y = float(np.nanmax(y)) if len(y) else 20.0
-        if ax_speed_right is not None:
-            ax_speed_right.set_visible(True)
-            _style_ax(ax_speed_right)
-            ax_speed_right.plot(
-                minutes, y, color="#bc8cff", lw=2.0, zorder=3,
-                label="Metabolic Power (W/kg)",
-            )
-            ax_speed_right.fill_between(
-                minutes, 0, y, color="#bc8cff", alpha=0.15, zorder=2,
-            )
-            ax_speed_right.set_ylabel("Metabolic Power (W/kg)", color="#bc8cff", fontsize=10)
-            # ax.clear() (called every animation frame) resets the twin axis'
-            # label position to 'left' while leaving its ticks on the right,
-            # so re-pin the label to the right-hand side.
-            ax_speed_right.yaxis.set_label_position("right")
-            ax_speed_right.tick_params(axis="y", colors="#bc8cff")
-            ax_speed_right.set_ylim(0, max_y * 1.25)
-            ax_speed.set_ylabel("")
+    for idx, (metric_name, ax_m) in enumerate(zip(parsed_metrics, axes_list)):
+        spec = _TIMELINE_METRIC_SPECS[metric_name]
+        y = metrics[metric_name]
+        if idx == 0:
+            primary_y = y
         else:
-            ax_speed.plot(
-                minutes, y, color="#bc8cff", lw=2.0, zorder=3,
-                label="Metabolic Power (W/kg)",
+            _style_ax(ax_m)
+            ax_m.patch.set_visible(False)
+            # ax.clear() resets spine & tick positions on every animation frame,
+            # so re-pin each extra twinx() axis to the left and offset outward.
+            ax_m.yaxis.set_label_position("left")
+            ax_m.yaxis.tick_left()
+            ax_m.spines["right"].set_visible(False)
+            ax_m.spines["left"].set_visible(True)
+            ax_m.spines["left"].set_position(("outward", 64 * idx))
+            ax_m.spines["left"].set_color(spec["color"])
+
+        ax_m.plot(
+            minutes,
+            y,
+            color=spec["color"],
+            lw=spec["lw"],
+            ls=spec["ls"],
+            zorder=3,
+            label=_timeline_metric_label(metric_name, rolling_window_min),
+        )
+        if not multi_axis:
+            ax_m.fill_between(
+                minutes, 0, y, color=spec["color"], alpha=spec["fill_alpha"], zorder=2
             )
-            ax_speed.fill_between(minutes, 0, y, color="#bc8cff", alpha=0.15, zorder=2)
-            ax_speed.set_ylabel("Metabolic Power (W/kg)", fontsize=10)
-            ax_speed.set_ylim(0, max_y * 1.25)
-        ax_speed.set_title(
-            f"{p_str}Match Metabolic Power Profile (di Prampero / Osgnach W/kg)",
-            fontsize=11, pad=8,
-        )
-        primary_y = y
 
-    else:  # "all"
-        if ax_speed_right is not None:
-            ax_speed_right.set_visible(True)
-            _style_ax(ax_speed_right)
-        sp = metrics["speed"]
-        ac = metrics["accel"]
-        mp = metrics["metabolic_power"]
+        max_y = float(np.nanmax(y)) if len(y) else spec["default_max"]
+        if not np.isfinite(max_y) or max_y <= 0:
+            max_y = spec["default_max"]
+        ax_m.set_ylim(0, max_y * 1.30)
+        ax_m.set_ylabel(spec["ylabel"], color=spec["color"], fontsize=10)
+        ax_m.tick_params(axis="y", colors=spec["color"])
+        if idx == 0 and multi_axis:
+            ax_m.spines["left"].set_color(spec["color"])
 
-        ax_speed.plot(
-            minutes, sp, color=_BASELINE_COL, lw=2.2, zorder=3,
-            label=f"Speed ({rolling_window_min}m roll, m/s)",
-        )
-        ax_speed.plot(
-            minutes, ac, color="#3fb950", lw=1.8, zorder=3,
-            label="Mean |Accel| (m/s²)",
-        )
-        max_left = max(
-            float(np.nanmax(sp)) if len(sp) else 4.0,
-            float(np.nanmax(ac)) if len(ac) else 2.0,
-        )
-        ax_speed.set_ylabel("Speed (m/s) & Accel (m/s²)", fontsize=10)
-        ax_speed.set_ylim(0, max_left * 1.35)
-
-        if ax_speed_right is not None:
-            ax_speed_right.plot(
-                minutes, mp, color="#bc8cff", lw=1.8, ls="--", zorder=3,
-                label="Metabolic Power (W/kg)",
+    if title_override is not None:
+        ax_base.set_title(title_override, fontsize=11, pad=8)
+    else:
+        if len(parsed_metrics) == 1:
+            title_body = _TIMELINE_METRIC_SPECS[parsed_metrics[0]]["title"].format(
+                rolling_window_min=rolling_window_min
             )
-            max_right = float(np.nanmax(mp)) if len(mp) else 20.0
-            ax_speed_right.set_ylabel("Metabolic Power (W/kg)", color="#bc8cff", fontsize=10)
-            # ax.clear() (called every animation frame) resets the twin axis'
-            # label position to 'left' while leaving its ticks on the right,
-            # so re-pin the label to the right-hand side.
-            ax_speed_right.yaxis.set_label_position("right")
-            ax_speed_right.tick_params(axis="y", colors="#bc8cff")
-            ax_speed_right.set_ylim(0, max_right * 1.35)
-
-        ax_speed.set_title(
-            f"{p_str}Match Workload Profile: Speed, Acceleration & Metabolic Power",
-            fontsize=11, pad=8,
-        )
-        primary_y = sp
+        else:
+            names = ", ".join(
+                _TIMELINE_METRIC_SPECS[m]["short_name"] for m in parsed_metrics
+            )
+            title_body = f"Match Workload Profile: {names}"
+        ax_base.set_title(f"{p_str}{title_body}", fontsize=11, pad=8)
 
     # Dim everything OUTSIDE the selected minute window so the selection itself
-    # renders on the plain panel background (the old in-window highlight
-    # lightened it and washed out the curves). The veil lives on the twin axis
-    # whenever it is active, because that axis paints after ``ax_speed`` and
-    # would otherwise leave the metabolic-power curve undimmed.
-    dim_ax = (
-        ax_speed_right
-        if ax_speed_right is not None and ax_speed_right.get_visible()
-        else ax_speed
-    )
+    # renders on the plain panel background. The veil lives on the last axis
+    # in ``axes_list`` because twinned axes paint in creation order.
+    dim_ax = axes_list[len(parsed_metrics) - 1]
     if window_range is not None:
         lo = min(max(float(window_range[0]), 0.0), x_max)
         hi = min(max(float(window_range[1]), 0.0), x_max)
@@ -720,13 +903,13 @@ def _draw_top_workload_panel(
         ev_y = np.interp(event_minutes, minutes, primary_y)
         past_mask = event_minutes <= current_minute
         if np.any(past_mask):
-            ax_speed.scatter(
+            ax_base.scatter(
                 event_minutes[past_mask], ev_y[past_mask],
                 color=_LOADING_COL, s=36, zorder=5, marker="o", edgecolors="#ffffff", lw=0.6,
                 label="Triggered Event",
             )
         if np.any(~past_mask):
-            ax_speed.scatter(
+            ax_base.scatter(
                 event_minutes[~past_mask], ev_y[~past_mask],
                 color=_NEUTRAL_COL, s=28, zorder=4, marker="o", alpha=0.7,
                 label="Upcoming Event",
@@ -746,25 +929,24 @@ def _draw_top_workload_panel(
         zorder=7,
     )
 
-    ax_speed.set_xlabel("Match Minute", fontsize=10)
-    ax_speed.set_xlim(0, x_max)
-    ax_speed.xaxis.grid(True, color=_GRID_COL, lw=0.6)
-    ax_speed.yaxis.grid(True, color=_GRID_COL, lw=0.6)
-    ax_speed.set_axisbelow(True)
+    ax_base.set_xlabel("Match Minute", fontsize=10)
+    ax_base.set_xlim(0, x_max)
+    ax_base.xaxis.grid(True, color=_GRID_COL, lw=0.6)
+    ax_base.yaxis.grid(True, color=_GRID_COL, lw=0.6)
+    ax_base.set_axisbelow(True)
 
-    # Legends — created on ``dim_ax`` so the outside-window veil (which lives
-    # on the twin axis when present) is painted underneath and cannot darken it.
-    h1, l1 = ax_speed.get_legend_handles_labels()
-    if dim_ax is ax_speed:
-        handles, labels = h1, l1
-    else:
-        h2, l2 = dim_ax.get_legend_handles_labels()
-        handles, labels = h1 + h2, l1 + l2
+    # Legends — created on ``dim_ax`` so the outside-window veil is painted underneath.
+    handles: List[Any] = []
+    labels: List[str] = []
+    for ax_m in axes_list[: len(parsed_metrics)]:
+        h_m, l_m = ax_m.get_legend_handles_labels()
+        handles.extend(h_m)
+        labels.extend(l_m)
     dim_ax.legend(
         handles, labels,
         loc="upper right", fontsize=8.5, facecolor="#21262d", edgecolor="#30363d",
         labelcolor=_TEXT_COL,
-        ncol=5 if top_metric == "all" and ax_speed_right is not None else 4,
+        ncol=min(max(len(handles), 1), 6),
     )
 
 
@@ -780,11 +962,10 @@ def _draw_speed_panel(
 ) -> None:
     """Backwards-compatible wrapper drawing only speed."""
     _draw_top_workload_panel(
-        ax_speed=ax_speed,
-        ax_speed_right=None,
+        timeline_axes=[ax_speed],
         minutes=minutes,
         metrics={"speed": rolling_speeds},
-        top_metric="speed",
+        timeline_metrics=("speed",),
         current_minute=current_minute,
         event_minutes=event_minutes,
         window_range=window_range,
@@ -807,12 +988,17 @@ def _draw_fatigue_shift(
     joint: bool = False,
     suptitle_text: Optional[str] = None,
     suptitle_y: float = 1.02,
+    z_lim: Optional[float] = None,
 ) -> None:
     """Draw the 3-panel fatigue-shift figure onto pre-created axes.
 
     Shared by :func:`plot_fatigue_shift` (single static figure) and
     :func:`animate_holdout_shifts` (one redraw per event).  All axes are
     restyled on every call so the drawing works on freshly-cleared axes.
+
+    ``z_lim`` optionally fixes the symmetric y-limit of the z-score axis
+    (e.g. a global limit shared across all animation frames).  When None,
+    the limit is derived from the current event's z-scores.
     """
     baseline_f, event_f = _compute_holdout_fatigue_factor(
         holdout_row, model_inputs, trace, feature_cols, train_mode, joint
@@ -853,6 +1039,10 @@ def _draw_fatigue_shift(
     ax2.set_facecolor(_BG_PANEL)
     ax2.tick_params(colors=_TEXT_COL)
     ax2.yaxis.label.set_color(_TEXT_COL)
+    # ax.clear() on a twinx() axis resets the label position to "left",
+    # making the φ label overlap the z label.  Re-pin both to the right.
+    ax2.yaxis.tick_right()
+    ax2.yaxis.set_label_position("right")
     for sp in ["top", "left", "bottom", "right"]:
         ax2.spines[sp].set_edgecolor("#30363d")
 
@@ -927,12 +1117,15 @@ def _draw_fatigue_shift(
     # axes symmetric around zero, padded to contain all bars, dots, and
     # error bars.  This keeps zero at the same vertical position on both
     # axes and guarantees nothing is clipped.
-    z_max = float(np.max(np.abs(y_obs_z))) if len(y_obs_z) else 1.0
     phi_max = float(
         np.max(np.abs(phi_mean) + phi_std)
     ) if len(phi_mean) else 1.0
     pad = 0.10
-    z_hi = z_max * (1.0 + pad)
+    if z_lim is not None and np.isfinite(z_lim) and z_lim > 0:
+        z_hi = float(z_lim)  # fixed across animation frames
+    else:
+        z_max = float(np.nanmax(np.abs(y_obs_z))) if np.isfinite(y_obs_z).any() else 1.0
+        z_hi = z_max * (1.0 + pad)
     phi_hi = phi_max * (1.0 + pad)
     ax_feat.set_ylim(-z_hi, z_hi)
     ax2.set_ylim(-phi_hi, phi_hi)
@@ -1190,6 +1383,44 @@ def _load_animation_data(
     return candidates, model_inputs
 
 
+def _make_animation_progress_callback(total_frames: int):
+    """Return a ``FuncAnimation.save`` progress_callback printing a console status bar."""
+    start = time.monotonic()
+    bar_width = 30
+    is_tty = sys.stdout.isatty()
+    last_bucket = -1
+
+    def _on_progress(frame_idx: int, total: int) -> None:
+        nonlocal last_bucket
+        n = max(int(total or total_frames), 1)
+        done = min(int(frame_idx) + 1, n)
+        frac = done / n
+        if not is_tty:
+            bucket = int(frac * 10)
+            if done < n and bucket == last_bucket:
+                return
+            last_bucket = bucket
+
+        filled = int(round(bar_width * frac))
+        bar = "█" * filled + "░" * (bar_width - filled)
+        elapsed = time.monotonic() - start
+        eta = (elapsed / done) * (n - done) if done > 0 else 0.0
+        if is_tty:
+            end_char = "\n" if done >= n else ""
+            sys.stdout.write(
+                f"\r    [{bar}] {frac * 100:5.1f}% ({done}/{n}) | "
+                f"{elapsed:5.1f}s elapsed | ETA {eta:4.1f}s{end_char}"
+            )
+        else:
+            sys.stdout.write(
+                f"    [{bar}] {frac * 100:5.1f}% ({done}/{n}) | "
+                f"{elapsed:5.1f}s elapsed | ETA {eta:4.1f}s\n"
+            )
+        sys.stdout.flush()
+
+    return _on_progress
+
+
 def animate_holdout_shifts(
     candidate_rows: pl.DataFrame,
     model_inputs: Dict[str, Any],
@@ -1207,29 +1438,28 @@ def animate_holdout_shifts(
     minute_step: Optional[float] = None,
     rolling_window_min: int = 1,
     tracking_path: Optional[str] = None,
-    top_metric: str = "all",
+    timeline_metrics: Union[str, Sequence[str]] = ("metabolic_power", "cumulative_distance"),
 ) -> str:
     """Create a matplotlib animation of the fatigue-shift plots synchronized
     with an animated top workload panel.
 
-    The top panel plots continuous rolling speed across all match minutes with
-    an animated vertical ticker line advancing at an even physical pace. The
-    bottom 3-panel fatigue-shift plots update to display each event as the
+    The top panel plots continuous workload metric(s) across all match minutes
+    with an animated vertical ticker line advancing at an even physical pace.
+    The bottom 3-panel fatigue-shift plots update to display each event as the
     ticker reaches that event's ``minute_start``. If the window begins before
     the first event, the upcoming first event is previewed (Option A). If the
     window extends past the last event, the last event remains displayed.
 
-    ``top_metric`` selects which workload curve(s) are drawn on the top
-    panel:
-
-      - ``"all"``        — speed (rolling avg) + acceleration (mean |a|) on the
-        left axis, metabolic power on a twinned right axis.
-      - ``"speed"``      — only speed (rolling avg).
-      - ``"accel"``      — only mean |acceleration| per minute.
-      - ``"metabolic_power"`` — only metabolic power (W/kg).
+    ``timeline_metrics`` accepts a comma-separated string or sequence of metric
+    names from ``{"metabolic_power", "cumulative_distance", "speed", "accel"}``
+    (default: ``("metabolic_power", "cumulative_distance")``). When multiple
+    metrics are specified, their y-axes are stacked on the left side of the
+    top panel via ``twinx()``.
     """
     if output_format not in ("mp4", "gif"):
         raise ValueError("output_format must be 'mp4' or 'gif'.")
+
+    parsed_metrics = _parse_timeline_metrics(timeline_metrics)
 
     out_dir = out_dir or _VISUALS_DIR
     os.makedirs(out_dir, exist_ok=True)
@@ -1301,7 +1531,11 @@ def animate_holdout_shifts(
     mode_suffix = f"_{train_mode}" if train_mode != "full" else ""
     joint_suffix = "_joint" if joint else ""
     player_suffix = "" if player_id is None else f"_player{player_id}"
-    metric_suffix = f"_{top_metric}" if top_metric != "all" else ""
+    metric_suffix = (
+        ""
+        if parsed_metrics == ("metabolic_power", "cumulative_distance")
+        else f"_{'_'.join(parsed_metrics)}"
+    )
     lo = "none" if minute_start is None else f"{float(minute_start):g}"
     hi = "none" if minute_end is None else f"{float(minute_end):g}"
     filename = (
@@ -1310,31 +1544,34 @@ def animate_holdout_shifts(
     )
     out_path = os.path.join(out_dir, filename)
 
-    fig, ax_speed, ax_speed_right, ax_kde, ax_feat, ax_cont, ax2 = _build_fatigue_shift_figure(
-        include_speed_panel=True
+    meta = _load_match_player_metadata(match_id=match_id, player_id=player_id, root_dir=_ROOT)
+    headline_text = _format_animation_headline(match_id=match_id, player_id=player_id, meta=meta)
+
+    fig, timeline_axes, ax_kde, ax_feat, ax_cont, ax2 = _build_fatigue_shift_figure(
+        include_speed_panel=True,
+        n_timeline_axes=len(parsed_metrics),
     )
-    fig.subplots_adjust(top=0.93, bottom=0.10, left=0.06, right=0.96, hspace=0.35)
+    left_margin = 0.06 + 0.042 * max(0, len(parsed_metrics) - 1)
+    fig.subplots_adjust(top=0.93, bottom=0.10, left=left_margin, right=0.96, hspace=0.35)
+
+    # Fixed z-score axis limit for the feature panel: global max |z| across
+    # every event in this animation (+10% padding) so the scale does not jump
+    # between frames and no bar is ever clipped.
+    y_mean_arr = np.asarray(model_inputs["y_mean"], dtype=np.float64)
+    y_std_arr = np.asarray(model_inputs["y_std"], dtype=np.float64)
+    z_all = (
+        event_rows.select(feature_cols).cast(pl.Float64).to_numpy() - y_mean_arr
+    ) / y_std_arr
+    z_lim_global = (
+        float(np.nanmax(np.abs(z_all))) * 1.10 if np.isfinite(z_all).any() else None
+    )
 
     def update(i: int):
         t = float(timeline[i])
-        for ax in (ax_speed, ax_speed_right, ax_kde, ax_feat, ax_cont, ax2):
+        for ax in (*timeline_axes, ax_kde, ax_feat, ax_cont, ax2):
             ax.clear()
 
-        # 1. Redraw top workload panel with animated vertical ticker
-        _draw_top_workload_panel(
-            ax_speed=ax_speed,
-            ax_speed_right=ax_speed_right,
-            minutes=match_minutes,
-            metrics=metrics,
-            top_metric=top_metric,
-            current_minute=t,
-            event_minutes=event_minutes,
-            window_range=(anim_start, anim_end),
-            player_id=player_id,
-            rolling_window_min=rolling_window_min,
-        )
-
-        # 2. Synchronized event selection
+        # 1. Synchronized event selection
         idx = int(np.searchsorted(event_minutes, t, side="right") - 1)
         if idx < 0:
             # Pre-event: Option A (preview first event with upcoming tag)
@@ -1350,19 +1587,39 @@ def animate_holdout_shifts(
         ev_sub = row["event_subtype"][0] if "event_subtype" in row.columns else "event"
         ev_str = f"min {ev_min:.1f}" if ev_min is not None else "n/a"
 
+        subtitle_text = (
+            f"Match Min {t:.1f} | Frame {i + 1}/{n_frames} | "
+            f"{status_tag} {ev_sub} ({ev_str})"
+        )
+
+        # 2. Redraw top workload panel with animated vertical ticker
+        _draw_top_workload_panel(
+            timeline_axes=timeline_axes,
+            minutes=match_minutes,
+            metrics=metrics,
+            timeline_metrics=parsed_metrics,
+            current_minute=t,
+            event_minutes=event_minutes,
+            window_range=(anim_start, anim_end),
+            player_id=player_id,
+            rolling_window_min=rolling_window_min,
+            title_override=subtitle_text,
+        )
+
         # 3. Redraw bottom 3 panels
         _draw_fatigue_shift(
             fig, ax_kde, ax_feat, ax_cont, ax2,
             row, model_inputs, trace, feature_cols, train_mode, joint,
-            suptitle_text=(
-                f"SkillCorner Fatigue Model — Match Min {t:.1f} · {status_tag} · "
-                f"{ev_sub} ({ev_str}) · Frame {i + 1}/{n_frames}"
-            ),
+            suptitle_text=headline_text,
             suptitle_y=0.98,
+            z_lim=z_lim_global,
         )
-        return (ax_speed, ax_kde, ax_feat, ax_cont, ax2)
+        return (*timeline_axes, ax_kde, ax_feat, ax_cont, ax2)
 
-    print(f"[*] Rendering {n_frames} frames -> {out_path}")
+    msg = f"[*] Rendering {n_frames} frames "
+    if player_id:
+        msg += f"for player {player_id} "
+    print(f"{msg}...")
     anim = FuncAnimation(
         fig, update, frames=n_frames, interval=1000.0 / float(fps), blit=False,
     )
@@ -1371,7 +1628,12 @@ def animate_holdout_shifts(
         if output_format == "mp4"
         else PillowWriter(fps=fps)
     )
-    anim.save(out_path, writer=writer, dpi=100)
+    anim.save(
+        out_path,
+        writer=writer,
+        dpi=100,
+        progress_callback=_make_animation_progress_callback(n_frames),
+    )
     plt.close(fig)
     print(f"[✓] Fatigue-shift animation saved -> {out_path}")
     return out_path
@@ -1441,11 +1703,11 @@ def main() -> None:
         help="Rolling window size in minutes for top speed line chart (default: 5).",
     )
     parser.add_argument(
-        "--top_graph_metric", type=str, choices=["all", "speed", "accel", "metabolic_power"], default="all",
+        "--timeline_metrics", type=str, default="metabolic_power,cumulative_distance",
         help=(
-            "Metric(s) to plot on the top animated match-minute chart: 'all' overlays speed, "
-            "acceleration, and metabolic power; or select an individual metric: 'speed', 'accel', "
-            "or 'metabolic_power' (default: all)."
+            "Comma-separated list of metrics to plot on the top animated match-minute "
+            "timeline: any combination of 'metabolic_power', 'cumulative_distance', "
+            "'speed', 'accel' (default: 'metabolic_power,cumulative_distance')."
         ),
     )
     parser.add_argument(
@@ -1496,7 +1758,7 @@ def main() -> None:
         minute_step=args.minute_step,
         rolling_window_min=args.rolling_window,
         tracking_path=args.tracking_path,
-        top_metric=args.top_graph_metric,
+        timeline_metrics=args.timeline_metrics,
     )
 
 
