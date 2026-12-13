@@ -311,16 +311,40 @@ def build_fatigue_model(
             # standard deviations of speed reduction).  For a tracking-only response set the
             # convention flips (e.g. cum_min_sprint = +1: positive f = above-peers sprint
             # accumulation); pass anchor_value explicitly in that case.
-            phi_anchor = pt.as_tensor_variable(np.array([anchor_value]))
-            # phi_free[k]: loadings of the non-anchor features on f. Normal(0, 1): the anchor
-            #   (-1) fixes the scale, so other loadings are expected to be of similar magnitude.
-            phi_free = pm.Normal("phi_free", mu=0.0, sigma=1.0, shape=n_features - 1)
-            if anchor_idx == 0:
-                phi_tensor = pt.concatenate([phi_anchor, phi_free])
-            elif anchor_idx == n_features - 1:
-                phi_tensor = pt.concatenate([phi_free, phi_anchor])
-            else:
-                phi_tensor = pt.concatenate([phi_free[:anchor_idx], phi_anchor, phi_free[anchor_idx:]])
+            #
+            # When anchor_value < 0, also constrain any other speed loadings in
+            # feature_cols to be strictly negative (-HalfNormal(1)) so a chain cannot
+            # settle into a sign-flipped local mode where f_latent flips sign and the
+            # non-anchor speed loadings flip positive to outvote the single anchor.
+            neg_speed_features = (
+                "speed_mean_mps",
+                "speed_max_mps",
+                "midhip_speed_mean",
+                "midhip_speed_max",
+            )
+            neg_indices = (
+                [
+                    i for i, col in enumerate(feature_cols)
+                    if i != anchor_idx and col in neg_speed_features
+                ]
+                if anchor_value < 0
+                else []
+            )
+            free_indices = [
+                i for i in range(n_features)
+                if i != anchor_idx and i not in neg_indices
+            ]
+
+            phi_tensor = pt.zeros(n_features)
+            phi_tensor = pt.set_subtensor(phi_tensor[anchor_idx], anchor_value)
+            if neg_indices:
+                # phi_neg_mag[k]: magnitude of negative-constrained speed loadings.
+                phi_neg = -pm.HalfNormal("phi_neg_mag", sigma=1.0, shape=len(neg_indices))
+                phi_tensor = pt.set_subtensor(phi_tensor[neg_indices], phi_neg)
+            if free_indices:
+                # phi_free[k]: loadings of the remaining non-anchor features on f.
+                phi_free = pm.Normal("phi_free", mu=0.0, sigma=1.0, shape=len(free_indices))
+                phi_tensor = pt.set_subtensor(phi_tensor[free_indices], phi_free)
             # phi[k]: full loading vector with the anchor value spliced in (Deterministic).
             phi = pm.Deterministic("phi", phi_tensor, dims="feature")
         else:
