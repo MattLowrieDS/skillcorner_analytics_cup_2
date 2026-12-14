@@ -9,8 +9,8 @@ Cells report ``"N/A"`` when a feature is not part of a model's feature set.
 
 Usage examples::
 
-    python experiments/factor_loadings.py -m1 model_data/fatigue_idata_tracking.nc -m2 model_data/fatigue_idata_full.nc
-    python experiments/factor_loadings.py --model_nc_path_1 model_data/a.nc --model_nc_path_2 model_data/b.nc --tablefmt grid
+    python experiments/compare_factor_loadings.py -m1 model_data/fatigue_idata_tracking.nc -m2 model_data/fatigue_idata_full.nc
+    python experiments/compare_factor_loadings.py --model_nc_path_1 model_data/a.nc --model_nc_path_2 model_data/b.nc --tablefmt grid
 """
 
 from __future__ import annotations
