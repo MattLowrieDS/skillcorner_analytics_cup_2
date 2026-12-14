@@ -5,7 +5,8 @@ Loads posterior draws of ``phi`` (φ), ``sigma`` (σ), and ``f_latent`` (f)
 directly via ``netCDF4.Dataset`` and prints a 2-row comparison table (Precision
 and Reliability) with ``mean ± SD [94% CI]``.
 
-Precision is inverse variance (1/SD²), so higher = sharper / lower estimation error. 
+Precision is inverse measurement-error variance (1/SD²) of the latent factor estimate,
+so higher = sharper / lower estimation error. 
 
 Reliability is on a 0 to 1 scale (like R²: 0 = pure noise, 1 = perfect measurement),
 so higher = more of the observed score is true latent fatigue rather than noise.
@@ -24,8 +25,11 @@ Usage examples::
 
     python experiments/calculate_precision_and_reliability.py
     python experiments/calculate_precision_and_reliability.py \
-        --model1 model_data/fatigue_idata_tracking.nc \
-        --model2 model_data/fatigue_idata_full.nc
+        --model_nc_path_1 model_data/fatigue_idata_tracking.nc \
+        --model_nc_path_2 model_data/fatigue_idata_full.nc
+    python experiments/calculate_precision_and_reliability.py \
+        -m1 model_data/fatigue_idata_tracking.nc \
+        -m2 model_data/fatigue_idata_full.nc
 """
 
 from __future__ import annotations
@@ -79,12 +83,14 @@ def main() -> None:
         description="Compare measurement precision and factor reliability of two .nc models."
     )
     parser.add_argument(
-        "--model1",
+        "-m1",
+        "--model_nc_path_1",
         default=DEFAULT_MODEL1,
         help="Path to the first .nc file (default: model_data/fatigue_idata_tracking.nc).",
     )
     parser.add_argument(
-        "--model2",
+        "-m2",
+        "--model_nc_path_2",
         default=DEFAULT_MODEL2,
         help="Path to the second .nc file (default: model_data/fatigue_idata_full.nc).",
     )
@@ -95,10 +101,10 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    m1 = compute_metrics(args.model1)
-    m2 = compute_metrics(args.model2)
+    m1 = compute_metrics(args.model_nc_path_1)
+    m2 = compute_metrics(args.model_nc_path_2)
 
-    headers = ["Metric", _stem(args.model1), _stem(args.model2)]
+    headers = ["Metric", _stem(args.model_nc_path_1), _stem(args.model_nc_path_2)]
     rows = [
         ["Precision", format_cell(m1["precision"]), format_cell(m2["precision"])],
         ["Reliability", format_cell(m1["reliability"]), format_cell(m2["reliability"])],
