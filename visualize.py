@@ -35,7 +35,7 @@ import matplotlib
 import numpy as np
 import polars as pl
 from scipy.signal import butter, filtfilt
-from scipy.stats import gaussian_kde
+from scipy.stats import gaussian_kde, mannwhitneyu
 
 matplotlib.use("Agg")
 
@@ -974,6 +974,25 @@ def _draw_speed_panel(
     )
 
 
+def _hdi_width(samples: np.ndarray, prob: float = 0.94) -> float:
+    """Return the width (upper - lower) of the highest density interval."""
+    lo, hi = np.asarray(
+        az.hdi(np.asarray(samples, dtype=np.float64), prob=prob),
+        dtype=np.float64,
+    )
+    return float(hi - lo)
+
+
+def _prob_superiority(x: np.ndarray, y: np.ndarray) -> float:
+    """Return P(X > Y) + 0.5 * P(X == Y) across all pairs (Mann-Whitney CLES)."""
+    x_arr = np.asarray(x, dtype=np.float64)
+    y_arr = np.asarray(y, dtype=np.float64)
+    if len(x_arr) == 0 or len(y_arr) == 0:
+        return float("nan")
+    u_stat = mannwhitneyu(x_arr, y_arr, alternative="two-sided").statistic
+    return float(u_stat / (len(x_arr) * len(y_arr)))
+
+
 def _draw_fatigue_shift(
     fig,
     ax_kde,
@@ -1064,8 +1083,12 @@ def _draw_fatigue_shift(
     kde_event = gaussian_kde(event_f,    bw_method=0.3)
 
     shift     = np.median(event_f) - np.median(baseline_f)
-    shift_pct = abs(shift / (np.median(baseline_f) if abs(np.median(baseline_f)) > 1e-6 else 1.0)) * 100
-    direction = "↑ more fatigued" if shift > 0 else "↓ less fatigued"
+    hdi_base  = _hdi_width(baseline_f, prob=0.94)
+    hdi_event = _hdi_width(event_f,    prob=0.94)
+    hdi_ratio = hdi_event / hdi_base if hdi_base > 0 else np.nan
+    hdi_ratio_str = f"{hdi_ratio:.2f}" if np.isfinite(hdi_ratio) else "N/A"
+    prob_sup = _prob_superiority(event_f, baseline_f)
+    prob_sup_str = f"{prob_sup:.2f}" if np.isfinite(prob_sup) else "N/A"
 
     # Baseline KDE is neutral; event-adjusted KDE is blue when the shift is
     # negative (less fatigued) and salmon when the shift is positive (more fatigued).
@@ -1093,7 +1116,7 @@ def _draw_fatigue_shift(
     )
     ax_kde.text(
         0.97, 0.97,
-        f"Median shift: {shift:+.3f}\n{direction}",
+        f"Median shift: {shift:+.3f}\n94% HDI ratio: {hdi_ratio_str}\nProb. superiority: {prob_sup_str}",
         transform=ax_kde.transAxes, ha="right", va="top", fontsize=9,
         color=_TITLE_COL,
         bbox=dict(boxstyle="round,pad=0.4", facecolor="#21262d", edgecolor="#30363d", alpha=0.9),
