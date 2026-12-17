@@ -2,6 +2,10 @@
 
 A hierarchical Bayesian model for fatigue prediction using biomechanical features from skeletal body pose data.
 
+My submission for the PySport x SkillCorner Analytics Cup 2.0, USA Edition using the Football Dataset.
+
+Presentation video: https://youtu.be/mpr3Y1Yn63A
+
 ## Introduction
 
 There are many approaches to estimating player fatigue during a football match. Existing approaches utilize data gathered from GPS, chest, or shin guard sensors that players wear during a match or training session. This project examines whether adding metrics derived from body pose data can improve the estimates of a fatigue prediction during match play.
@@ -51,10 +55,15 @@ python scripts/speed_per_event.py
 
 ## How To Run The Code
 
+```bash
+git clone https://github.com/MattLowrieDS/skillcorner_analytics_cup_2.git
+cd skillcorner_analytics_cup_2
+```
+
 ### Install Required Packages
 
 > [!NOTE]
-> The model was only tested using the Nutpie sampler. If installing on an Intel Mac, the local Python version must be between 3.12 and 3.14 to install the precompiled wheel for Nutpie, otherwise use the Conda install below. All other platforms should be able to install Nutpie using `pip`.
+> The model was only tested using the Nutpie sampler. If installing on an Intel Mac, the local Python version must be between 3.12 and 3.14, otherwise use the Conda install below. All other platforms can install Nutpie using `pip`.
 
 > [!NOTE]
 > To output mp4 animations from the `visualize.py` script, [`ffmpeg`](https://ffmpeg.org/download.html) must already be installed.
@@ -94,18 +103,20 @@ git lfs install
 After cloning this repo, `cd` into the root `skillcorner_analytics_cup_2` directory and clone the dependent repos and download the Hugging Face data.
 
 ```bash
-cd skillcorner_analytics_cup_2
 git clone https://github.com/MattLowrieDS/skillcorner_pose_viz.git
 git clone https://github.com/SkillCorner/opendata.git
 hf download SkillCorner/opendata-bodypose --repo-type dataset --local-dir .
 cd raw
 unzip 1925299.jsonl.zip
 unzip 1996435.jsonl.zip 
+cd ..
 ```
 
 ---
 
 ### Run Feature Engineering
+
+First run feature engineering. This will cache feature data locally.
 
 ```bash
 python feature_eng.py
@@ -115,10 +126,10 @@ python feature_eng.py
 
 ### Model training
 
-The default `--draws=` and `--tune=` flag values for MCMC sampling are set intentionally low so a default run of `train_model.py` can be used as a smoke test. Run this smoke test to make sure it can find all the required dependencies. Also note that `--chains=` defaults to `4` which is the minimum needed to ensure model convergence. PyMC runs each chain in parallel if your system has more than 4 cores, otherwise it needs to run them synchronously which can take longer to process.
+The default `--draws=` and `--tune=` flag values for MCMC sampling are set intentionally low for smoke testing. Run this test to make sure it can find all the required dependencies. Also note that `--chains=` defaults to `4` which is the minimum needed to ensure model convergence. PyMC runs each chain in parallel if your system has more than 4 cores, otherwise it needs to run them synchronously which can take longer to process.
 
 ```bash
-python train_model.py [options]
+python train_model.py
 ```
 
 Next train the model with tracking-only features. The model will need at least `2000` draws and tuning to converge.
@@ -167,6 +178,7 @@ The bottom three plots show the fatigue prediction from the trained model.
 
 ![fatigue prediction animation](readme_assets/fatigue_shift_holdout_animation_player18573_0_94.gif)
 
+Non-codeblock word count: 997
 ---
 
 ## License
