@@ -1,19 +1,63 @@
-# Hierarchical Bayesian model for Fatigue Prediction Using Body Pose Data
+# Using Body Pose Data to Estimate Unobserved Fatigue
 
-This repository contains code for per-event biomechanical feature engineering (`feature_eng.py`) 
-and a hierarchical Bayesian model for predicting fatigue as a latent variable (`fatigue_model.py`).
+A hierarchical Bayesian model for fatigue prediction using biomechanical features from skeletal body pose data.
 
----
+## Introduction
 
-## Dependencies
+There are many approaches to estimating player fatigue during a football match. Existing approaches utilize data gathered from GPS, chest, or shin guard sensors that players wear during a match or training session. This project examines whether adding metrics derived from body pose data can improve the estimates of a fatigue prediction during match play.
 
-The full set of Python packages required to run this codebase is declared in
-[`requirements.txt`](./requirements.txt).
+## Modeling Fatigue
 
-### Required Packages
+To compare the effect of body pose metrics on predicting fatigue, I use a Bayesian model, implemented in PyMC, to estimate fatigue as a latent variable. This allows the model to uncover a measurement for fatigue from observed values since no ground-truth fatigue data is available for this dataset.
+
+## Feature Engineering
+
+The model is trained twice, once with tracking-only derived features, and then again with the tracking features plus body pose derived features. The body pose features are generated from the SkillCorner open body pose dataset using a separate repo I created located at: https://github.com/MattLowrieDS/skillcorner_pose_viz. The tracking features are sourced from SkillCorner's dynamic events data for each match and include:
+
+* speed_mean_mps
+* speed_max_mps
+* accel_mean_mps2
+* accel_max_mps2
+* turn_radius_mean_m
+* turn_radius_min_m
+* turn_speed_mean_deg_s
+* turn_speed_max_deg_s
+
+The body pose features sourced from the `skillcorner_pose_viz` repo include:
+
+* stride_peak_separation_mean
+* stride_max
+* steps_total
+* cadence_spm
+* knee_left_mean
+* knee_right_mean
+* knee_flexion_range
+* hip_orient_mean_abs
+* turning_mean_abs
+* midhip_speed_mean
+* midhip_speed_max
+
+Events are aggregated per primary player and filtered by SkillCorner's per-joint error estimates. Although passing_option events have the lowest error, they also have the lowest speed. As a result **only off_ball_run events were used for training** because they combine the second-lowest error with the highest speed.
+
+There are 2 scripts available that show the analysis of joint error per event and speed per event:
+
+```bash
+python scripts/joint_mae_by_event.py 
+```
+
+```bash
+python scripts/speed_per_event.py
+```
+
+## How To Run The Code
+
+### Install Required Packages
 
 > [!NOTE]
-> The model was only tested using the Nutpie sampler. If installing on an Intel Mac, the local Python version must be between 3.12 and 3.14 to install the precompiled wheel for Nutpie, otherwise use the Conda install below.
+> The model was only tested using the Nutpie sampler. If installing on an Intel Mac, the local Python version must be between 3.12 and 3.14 to install the precompiled wheel for Nutpie, otherwise use the Conda install below. All other platforms should be able to install Nutpie using `pip`.
+
+> [!NOTE]
+> To output mp4 animations from the `visualize.py` script, [`ffmpeg`](https://ffmpeg.org/download.html) must already be installed.
 
 Using **pip**:
 
@@ -27,9 +71,9 @@ Using **conda**:
 conda install -c conda-forge numpy polars scipy "pymc>=6.4.0" nutpie pytensor arviz xarray netcdf4 matplotlib huggingface_hub
 ```
 
-### Git LFS
+### Install Git LFS
 
-Some files in the [SkillCorner/opendata](https://github.com/SkillCorner/opendata) repository are stored with Git LFS, so installing `git-lfs` before cloning ensures those large files are downloaded correctly rather than as pointer files:
+Some files in the [SkillCorner/opendata](https://github.com/SkillCorner/opendata) repository are stored using Git LFS, so installing `git-lfs` before cloning ensures those large files are downloaded correctly rather than as pointer files:
 
 **Linux (Debian/Ubuntu)**:
 
@@ -47,7 +91,7 @@ git lfs install
 
 ### Additional Repos
 
-After cloning this repo, `cd` into the root directory and clone the dependent repos and download the Hugging Face data.
+After cloning this repo, `cd` into the root `skillcorner_analytics_cup_2` directory and clone the dependent repos and download the Hugging Face data.
 
 ```bash
 cd skillcorner_analytics_cup_2
@@ -61,115 +105,70 @@ unzip 1996435.jsonl.zip
 
 ---
 
-## `feature_eng.py`
-
-Implements Phase 1 of the fatigue pipeline: streaming extraction of per-event
-biomechanical features from the 25 fps body-pose JSONL files (restricted to
-`off_ball_run` events, `event_type_id == 1`).
-
-### Command line options
-
-**None.** The script takes no CLI arguments and runs standalone via:
+### Run Feature Engineering
 
 ```bash
 python feature_eng.py
 ```
 
-### Outputs
-
-- Writes one feature Parquet file per supported match to the cache directory:
-
-  - `.cache/features/1925299_fatigue_features.parquet`
-  - `.cache/features/1996435_fatigue_features.parquet`
-
-- Console output: per-match progress (`[*] Building fatigue features for match ...`),
-  success (`[✓] Wrote ... feature rows -> ...`) or skip (`[!] No feature rows ...`)
-  messages, and a final completion marker.
-
-- It consumes (reads) the raw pose JSONL, the OpenData events CSV, workload lookup
-  tables, and joint-offset caches; it does not write anything else.
-
 ---
 
-## `train_model.py` (model defined in `fatigue_model.py`)
+### Model training
 
-Implements Phase 2: hierarchical Bayesian fatigue model (PyMC) with partial
-pooling event → player → match and a latent per-player fatigue trajectory.
-
-### Command line options
-
-Run via:
+The default `--draws=` and `--tune=` flag values for MCMC sampling are set intentionally low so a default run of `train_model.py` can be used as a smoke test. Run this smoke test to make sure it can find all the required dependencies. Also note that `--chains=` defaults to `4` which is the minimum needed to ensure model convergence. PyMC runs each chain in parallel if your system has more than 4 cores, otherwise it needs to run them synchronously which can take longer to process.
 
 ```bash
 python train_model.py [options]
 ```
 
-| Option | Type | Default | Description |
-|---|---|---|---|
-| `--holdout_seed` | int | `None` | Random seed for reproducible holdout selection (`None` = random each run). |
-| `--holdout_minute_start` | float | `None` | Earliest match minute (inclusive) the holdout event may occur at. If only this is set, minute must be `>= start`. |
-| `--holdout_minute_end` | float | `None` | Latest match minute (inclusive) the holdout event may occur at. If only this is set, minute must be `<= end`. If both are unset, the holdout row is chosen uniformly at random. |
-| `--draws` | int | `100` | Number of posterior draws per chain. |
-| `--tune` | int | `100` | Number of tuning steps per chain. |
-| `--chains` | int | `4` | Number of MCMC chains. |
-| `--match_pooling` | str | `none` | Pooling of match-level hyperpriors: `none` (independent per match), `partial` (shared global distribution, non-centred) or `complete` (one shared set). Non-`none` variants write `fatigue_trace_<mode>_<pooling>.nc`. |
-| `--random_seed` | int | `None` | Seed for NUTS sampling. |
-| `--train_mode` | str | `full` | Feature-set mode: `pose` (11 pose biomechanical features), `tracking` (8 tracking mean+max/min features), or `full` (tracking + pose, 19 features). Default: `full`. |
-
-Note: the programmatic defaults in `run_fatigue_model()` are `draws=500`, `tune=500`, `chains=4`; the CLI defaults are `draws=100`, `tune=100`.
-
-### Outputs
-
-| Output | Path | Notes |
-|---|---|---|
-| MCMC trace (InferenceData) | `model_data/fatigue_trace<mode><joint>.nc` | e.g. `model_data/fatigue_trace.nc` (full), `model_data/fatigue_trace_pose.nc` (pose), `model_data/fatigue_trace_tracking.nc` (tracking); joint runs append `_joint` (e.g. `fatigue_trace_pose_joint.nc`). Full-mode names are unsuffixed. |
-| Convergence trace plot | `visuals/fatigue_convergence<mode>.png` | e.g. `visuals/fatigue_convergence.png` (full), `visuals/fatigue_convergence_pose.png` (pose), `visuals/fatigue_convergence_tracking.png` (tracking). |
-| Fatigue-shift holdout plot | `visuals/fatigue_shift_holdout<mode>.png` | e.g. `visuals/fatigue_shift_holdout.png` (full), `visuals/fatigue_shift_holdout_pose.png` (pose), `visuals/fatigue_shift_holdout_tracking.png` (tracking). |
-| Console output | stdout | Prints: train mode + response-feature count, anchor used, held-out row selection (player/match/subtype/minute), training-row count, trace-write confirmation, and `beta_p` / `f_latent` posterior summaries. |
-
-### Typical workflow
+Next train the model with tracking-only features. The model will need at least `2000` draws and tuning to converge.
 
 ```bash
-# 1. Build features (requires raw pose + OpenData files to be present)
-python feature_eng.py
-
-# 2. Fit the Bayesian fatigue model (expects .cache/features/*_fatigue_features.parquet)
-python train_model.py --train_mode full
+python train_model.py --draws=2000 --tune=2000 --train_mode=tracking
 ```
 
-Mode-specific examples:
+The training output will print a summary table of model intrinsics for all 58 players. To check model convergence, the `r_hat` mean and max should be less than or equal to `1.01` and `ess_bulk` mean should be at least greater than `400` (100 times 4 chains), but ideally should be around `8000` (2000 draws times 4 chains).
+
+<pre><code>Summary of beta_p:
+            mean         sd   eti89_lb   eti89_ub      ess_bulk     ess_tail      r_hat  mcse_mean    mcse_sd
+count  58.000000  58.000000  58.000000  58.000000     58.000000    58.000000  58.000000  58.000000  58.000000
+mean    0.055448   0.386172  -0.559983   0.668879   <span style="color:#00ff00">8968.988897</span>  6120.110931   <span style="color:#00ff00">1.000500</span>   0.004121   0.004466
+std     0.415247   0.137771   0.517568   0.434214   1892.122606   403.709751   0.000628   0.001523   0.001894
+min    -1.525000   0.185000  -2.442000  -0.689000   3558.164000  4921.118000   1.000000   0.002000   0.002000
+25%    -0.104000   0.280500  -0.893500   0.461000   8125.941000  5906.233250   1.000000   0.003000   0.003000
+50%     0.082500   0.339000  -0.635000   0.720000   9331.954500  6141.886500   1.000000   0.004000   0.004000
+75%     0.273500   0.528500  -0.251750   0.965000  10364.763750  6431.037750   1.001000   0.005000   0.006000
+max     0.976000   0.614000   0.457000   1.529000  12014.566000  6721.567000   <span style="color:#00ff00">1.002000</span>   0.009000   0.008000
+</code></pre>
+
+Next train the model with combined pose and tracking features. Check for the same convergence metrics.
 
 ```bash
-python train_model.py --train_mode pose --draws 100 --tune 100
-python train_model.py --train_mode tracking --draws 100 --tune 100
-python train_model.py --train_mode full --draws 100 --tune 100
+python train_model.py --draws=2000 --tune=2000 --train_mode=full
 ```
 
-Holdout can be constrained to a minute window, e.g.:
+### Create Animation Visualization
+
+With both models trained, animations can be created of a full match of fatigue predictions for all a player's events by passing the match id, player id, and training mode to the `scripts/create_match_animation.sh` script. Player ids and number of events per match can be viewed by running the `scripts/rosters.py` script. Example:
 
 ```bash
-python train_model.py --train_mode full --holdout_minute_start 60 --holdout_minute_end 90
+./scripts/create_match_animation.sh --match_id=1996435 --player_id=18573 --mode=full
 ```
+
+The resulting animation plots fatigue predictions for all of the specified player's off_ball_run events during the match along with the match timeline. The top timeline plot shows the player's metabolic power output and cumulative distance covered for every minute of the match. 
+
+The bottom three plots show the fatigue prediction from the trained model.
+
+*  Left plot: shows the probability distribution of the player's fatigue during the event compared to the global baseline of all players. A KDE curve shifted to the left means the player is predicted to have less fatigue than the baseline and shifted to the right means more fatigue. The median shift value measures by how many standard deviations the player is more or less fatigued. The "94% HDI ratio" score quantifies how much uncertainty there is in the player's fatigue distribution compared to the baseline. A ratio less than 1 means there is less uncertainty in the prediction, and greater than 1 means there is more uncertainty. The probability of superiority score translates to a percentage probability of fatigue (e.g., 0.89 means "89% fatigued").
+
+*  Middle plot: shows how the measurements for each feature for the player during the event map to the factor loadings the model has learned for each feature. Factor loadings describe how strongly each observed variable relates to an underlying latent fatigue variable. The individual feature values are z-scored to correlate to the unitless scale of the factor loadings.
+
+*  Right plot: multiplies each z-scored feature value during the event with its factor loading to measure how much influence it has on predicting fatigue. This allows for fine-grained analysis of the factors that contribute to a player's fatigue.
+
+![fatigue prediction animation](readme_assets/fatigue_shift_holdout_animation_player18573_0_94.gif)
 
 ---
 
-## `scripts/rosters.py`
+## License
 
-Prints a per-match roster table with player ids for matches `1925299` and `1996435`.
-It combines the OpenData match metadata (`*_match.json`) with off-ball-run events from the
-dynamic events CSV (`event_type_id == 1`, the same filter used by `feature_eng.py`).
-
-```bash
-python scripts/rosters.py
-```
-
-### Outputs
-
-Prints one table per match to stdout; nothing is written to disk. Columns:
-`player_id`, `player_name`, `position`, `team`, `starting_minute`,
-`ending_minute`, `event_count`, `total_dist_m`, `status`.
-
-`total_dist_m` is the total metres travelled by the player over the match,
-taken from the cumulative workload distance table in `tracking_workload.py`.
-
-Requires the [`opendata/`](#additional-repos) repo to be present.
+This project is licensed under the MIT License. See [LICENSE.md](LICENSE.md) for details.
