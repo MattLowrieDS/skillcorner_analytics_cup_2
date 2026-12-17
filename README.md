@@ -77,7 +77,7 @@ pip install -r requirements.txt
 Using **conda**:
 
 ```bash
-conda install -c conda-forge numpy polars scipy "pymc>=6.4.0" nutpie pytensor arviz xarray netcdf4 matplotlib huggingface_hub
+conda install -c conda-forge numpy polars scipy "pymc>=6.4.0" nutpie pytensor arviz xarray netcdf4 matplotlib tabulate huggingface_hub
 ```
 
 ### Install Git LFS
