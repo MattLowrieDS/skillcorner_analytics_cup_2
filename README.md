@@ -179,6 +179,7 @@ The bottom three plots show the fatigue prediction from the trained model.
 ![fatigue prediction animation](readme_assets/fatigue_shift_holdout_animation_player18573_0_94.gif)
 
 Non-codeblock word count: 997
+
 ---
 
 ## License
