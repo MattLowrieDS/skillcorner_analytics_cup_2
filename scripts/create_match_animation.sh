@@ -13,6 +13,7 @@
 #   scripts/create_match_animation.sh --match_id 1996435 --mode tracking
 #   scripts/create_match_animation.sh --match_id 1996435 --mode full --out_dir /tmp/animations
 #   scripts/create_match_animation.sh --match_id 1925299 --mode full --player_id 51002,287934
+#   scripts/create_match_animation.sh --match_id 1925299 --mode full --output_format gif
 
 set -u
 
@@ -23,10 +24,11 @@ MATCH_ID=""
 MODE=""
 OUT_DIR="__unset__"
 PLAYER_ID=""
+OUTPUT_FORMAT="mp4"
 
 usage() {
   cat <<EOF
-Usage: $(basename "$0") --match_id <ID> --mode <MODE> [--out_dir <DIR>] [--player_id <IDS>]
+Usage: $(basename "$0") --match_id <ID> --mode <MODE> [--out_dir <DIR>] [--player_id <IDS>] [--output_format <FORMAT>]
 
 Options:
   --match_id <ID>   Match id. Allowed values: 1925299, 1996435
@@ -38,7 +40,10 @@ Options:
   --player_id <IDS>
                     Only render these players. <IDS> is a single player id or a
                     comma-separated list of player ids (e.g. 51002,287934).
-                    Default: every player in the match roster.
+                    Default: every starting player in the match roster.
+  --output_format <FORMAT>
+                    Animation file format. Allowed values: mp4, gif
+                    Default: mp4
   -h, --help        Show this help message
 EOF
 }
@@ -98,6 +103,14 @@ while [[ $# -gt 0 ]]; do
       PLAYER_ID="${1#*=}"
       shift
       ;;
+    --output_format)
+      OUTPUT_FORMAT="${2:-}"
+      shift 2 || shift
+      ;;
+    --output_format=*)
+      OUTPUT_FORMAT="${1#*=}"
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -128,6 +141,14 @@ case "$MODE" in
   full|tracking) ;;
   *)
     echo "Error: --mode must be one of: full, tracking (got: $MODE)" >&2
+    exit 1
+    ;;
+esac
+
+case "$OUTPUT_FORMAT" in
+  mp4|gif) ;;
+  *)
+    echo "Error: --output_format must be one of: mp4, gif (got: $OUTPUT_FORMAT)" >&2
     exit 1
     ;;
 esac
@@ -178,5 +199,6 @@ for player_id in $PLAYER_IDS; do
     --trace_path="model_data/fatigue_idata_${MODE}.nc" \
     --feature_parquet=".cache/features/${MATCH_ID}_fatigue_features.parquet" \
     --out_dir="$OUT_DIR" \
-    --train_mode="$MODE"
+    --train_mode="$MODE" \
+    --output_format="$OUTPUT_FORMAT"
 done
