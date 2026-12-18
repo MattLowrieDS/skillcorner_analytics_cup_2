@@ -63,44 +63,25 @@ cd skillcorner_analytics_cup_2
 ### Install Required Packages
 
 > [!NOTE]
-> The model was only tested using the Nutpie sampler. If installing on an Intel Mac, the local Python version must be between 3.12 and 3.14, otherwise use the Conda install below. All other platforms can install Nutpie using `pip`.
+> The model was only tested using the Nutpie sampler. 
 
 > [!NOTE]
 > To output mp4 animations from the `visualize.py` script, [`ffmpeg`](https://ffmpeg.org/download.html) must already be installed.
-
-Using **pip**:
 
 ```bash
 pip install -r requirements.txt
 ```
 
-Using **conda**:
-
-```bash
-conda install -c conda-forge numpy polars scipy "pymc>=6.4.0" nutpie pytensor arviz xarray netcdf4 matplotlib tabulate huggingface_hub
-```
-
 ### Install Git LFS
-
-Some files in the [SkillCorner/opendata](https://github.com/SkillCorner/opendata) repository are stored using Git LFS, so installing `git-lfs` before cloning ensures those large files are downloaded correctly rather than as pointer files:
-
-**Linux (Debian/Ubuntu)**:
 
 ```bash
 sudo apt update && sudo apt install git-lfs
 git lfs install
 ```
 
-Using **conda**:
-
-```bash
-conda install -c conda-forge git-lfs
-git lfs install
-```
-
 ### Additional Repos
 
-After cloning this repo, `cd` into the root `skillcorner_analytics_cup_2` directory and clone the dependent repos and download the Hugging Face data.
+Clone the dependent repos and download the Hugging Face data.
 
 ```bash
 git clone https://github.com/MattLowrieDS/skillcorner_pose_viz.git
@@ -140,18 +121,6 @@ python train_model.py --draws=2000 --tune=2000 --train_mode=tracking
 
 The training output will print a summary table of model intrinsics for all 58 players. To check model convergence, the `r_hat` mean and max should be less than or equal to `1.01` and `ess_bulk` mean should be at least greater than `400` (100 times 4 chains), but ideally should be around `8000` (2000 draws times 4 chains).
 
-<pre><code>Summary of beta_p:
-            mean         sd   eti89_lb   eti89_ub      ess_bulk     ess_tail      r_hat  mcse_mean    mcse_sd
-count  58.000000  58.000000  58.000000  58.000000     58.000000    58.000000  58.000000  58.000000  58.000000
-mean    0.055448   0.386172  -0.559983   0.668879   <span style="color:#00ff00">8968.988897</span>  6120.110931   <span style="color:#00ff00">1.000500</span>   0.004121   0.004466
-std     0.415247   0.137771   0.517568   0.434214   1892.122606   403.709751   0.000628   0.001523   0.001894
-min    -1.525000   0.185000  -2.442000  -0.689000   3558.164000  4921.118000   1.000000   0.002000   0.002000
-25%    -0.104000   0.280500  -0.893500   0.461000   8125.941000  5906.233250   1.000000   0.003000   0.003000
-50%     0.082500   0.339000  -0.635000   0.720000   9331.954500  6141.886500   1.000000   0.004000   0.004000
-75%     0.273500   0.528500  -0.251750   0.965000  10364.763750  6431.037750   1.001000   0.005000   0.006000
-max     0.976000   0.614000   0.457000   1.529000  12014.566000  6721.567000   <span style="color:#00ff00">1.002000</span>   0.009000   0.008000
-</code></pre>
-
 Next train the model with combined pose and tracking features. Check for the same convergence metrics.
 
 ```bash
@@ -183,7 +152,7 @@ The resulting animation plots fatigue predictions for all of the specified playe
 
 The bottom three plots show the fatigue prediction from the trained model.
 
-*  Left plot: shows the probability distribution of the player's fatigue during the event compared to the global baseline of all players. A KDE curve shifted to the left means the player is predicted to have less fatigue than the baseline and shifted to the right means more fatigue. The "94% HDI ratio" score quantifies how much uncertainty there is in the player's fatigue distribution. A ratio less than 1 means there is less uncertainty in the prediction, and greater than 1 means there is more uncertainty. The probability of superiority score translates fatigue into a percentage (e.g., 0.89 means "89% fatigued").
+*  Left plot: shows the probability distribution of the player's fatigue during the event compared to the global baseline of all players. A KDE curve shifted to the left means the player is predicted to have less fatigue than the baseline and shifted to the right means more fatigue. The "94% HDI ratio" score quantifies how much uncertainty there is in the player's fatigue distribution. The probability of superiority score translates fatigue into a percentage (e.g., 0.89 means "89% fatigued").
 
 *  Middle plot: shows how the measurements for each feature during the event map to the factor loadings the model has learned for each feature. Factor loadings describe how strongly each observed variable relates to an underlying latent fatigue variable. The individual feature values are z-scored to correlate to the unitless scale of the loadings.
 
