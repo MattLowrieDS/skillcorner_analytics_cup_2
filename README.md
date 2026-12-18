@@ -1,8 +1,8 @@
 # Using Body Pose Data to Estimate Unobserved Fatigue
 
-A hierarchical Bayesian model for fatigue prediction using biomechanical features from skeletal body pose data.
+A hierarchical Bayesian model for fatigue prediction using biomechanical features from body pose data.
 
-My submission for the PySport x SkillCorner Analytics Cup 2.0, USA Edition using the Football Dataset.
+Original work for the PySport x SkillCorner Analytics Cup 2.0, USA Edition using the Football Dataset.
 
 Presentation video: https://youtu.be/mpr3Y1Yn63A
 
@@ -158,27 +158,40 @@ Next train the model with combined pose and tracking features. Check for the sam
 python train_model.py --draws=2000 --tune=2000 --train_mode=full
 ```
 
-### Create Animation Visualization
+### Evaluation
 
-With both models trained, animations can be created of a full match of fatigue predictions for all a player's events by passing the match id, player id, and training mode to the `scripts/create_match_animation.sh` script. Player ids and number of events per match can be viewed by running the `scripts/rosters.py` script. Example:
+With both models trained they can be compared to see how pose features improved fatigue predictions. The script `experiments/compare_factor_loadings.py` compares the standard deviation and error range for each model. The pose+tracking (full) model should have tighter ranges of each:
+
+```bash
+python experiments/compare_factor_loadings.py --model_nc_path_1=model_data/fatigue_idata_full.nc --model_nc_path_2=model_data/fatigue_idata_tracking.nc
+```
+
+The precision and reliability script should show higher results for the full model:
+
+```bash
+python experiments/calculate_precision_and_reliability.py --model_nc_path_1=model_data/fatigue_idata_full.nc --model_nc_path_2=model_data/fatigue_idata_tracking.nc
+```
+
+Animations can also be created of fatigue predictions for a full match for both models and visually compared. Player ids and number of events per match can be viewed by running the `scripts/rosters.py` script.
 
 ```bash
 ./scripts/create_match_animation.sh --match_id=1996435 --player_id=18573 --mode=full
+./scripts/create_match_animation.sh --match_id=1996435 --player_id=18573 --mode=tracking
 ```
 
-The resulting animation plots fatigue predictions for all of the specified player's off_ball_run events during the match along with the match timeline. The top timeline plot shows the player's metabolic power output and cumulative distance covered for every minute of the match. 
+The resulting animation plots fatigue predictions for all of the specified player's off_ball_run events. The top timeline plot shows the player's metabolic power output and cumulative distance covered for every minute of the match. 
 
 The bottom three plots show the fatigue prediction from the trained model.
 
-*  Left plot: shows the probability distribution of the player's fatigue during the event compared to the global baseline of all players. A KDE curve shifted to the left means the player is predicted to have less fatigue than the baseline and shifted to the right means more fatigue. The median shift value measures by how many standard deviations the player is more or less fatigued. The "94% HDI ratio" score quantifies how much uncertainty there is in the player's fatigue distribution compared to the baseline. A ratio less than 1 means there is less uncertainty in the prediction, and greater than 1 means there is more uncertainty. The probability of superiority score translates to a percentage probability of fatigue (e.g., 0.89 means "89% fatigued").
+*  Left plot: shows the probability distribution of the player's fatigue during the event compared to the global baseline of all players. A KDE curve shifted to the left means the player is predicted to have less fatigue than the baseline and shifted to the right means more fatigue. The "94% HDI ratio" score quantifies how much uncertainty there is in the player's fatigue distribution. A ratio less than 1 means there is less uncertainty in the prediction, and greater than 1 means there is more uncertainty. The probability of superiority score translates fatigue into a percentage (e.g., 0.89 means "89% fatigued").
 
-*  Middle plot: shows how the measurements for each feature for the player during the event map to the factor loadings the model has learned for each feature. Factor loadings describe how strongly each observed variable relates to an underlying latent fatigue variable. The individual feature values are z-scored to correlate to the unitless scale of the factor loadings.
+*  Middle plot: shows how the measurements for each feature during the event map to the factor loadings the model has learned for each feature. Factor loadings describe how strongly each observed variable relates to an underlying latent fatigue variable. The individual feature values are z-scored to correlate to the unitless scale of the loadings.
 
 *  Right plot: multiplies each z-scored feature value during the event with its factor loading to measure how much influence it has on predicting fatigue. This allows for fine-grained analysis of the factors that contribute to a player's fatigue.
 
 ![fatigue prediction animation](readme_assets/fatigue_shift_holdout_animation_player18573_0_94.gif)
 
-Non-codeblock word count: 997
+Non-codeblock word count: 994
 
 ---
 
