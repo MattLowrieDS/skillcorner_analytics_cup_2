@@ -2,7 +2,7 @@
 
 A hierarchical Bayesian model for fatigue prediction using biomechanical features from body pose data.
 
-Original work for the PySport x SkillCorner Analytics Cup 2.0, USA Edition using the Football Dataset.
+My submission for the PySport x SkillCorner Analytics Cup 2.0, USA Edition using the Football Dataset.
 
 Presentation video: https://youtu.be/mpr3Y1Yn63A
 
@@ -190,8 +190,6 @@ The bottom three plots show the fatigue prediction from the trained model.
 *  Right plot: multiplies each z-scored feature value during the event with its factor loading to measure how much influence it has on predicting fatigue. This allows for fine-grained analysis of the factors that contribute to a player's fatigue.
 
 ![fatigue prediction animation](readme_assets/fatigue_shift_holdout_animation_player18573_0_94.gif)
-
-Non-codeblock word count: 994
 
 ---
 
